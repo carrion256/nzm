@@ -5,7 +5,7 @@
 //! `rusqlite_migration`.
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite_migration::{M, Migrations};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -97,7 +97,10 @@ impl Registry {
              VALUES (?1, ?2, ?3, ?4)",
             params![
                 session.name,
-                session.layout_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                session
+                    .layout_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
                 session.status.to_string(),
                 session.created_at.to_rfc3339(),
             ],
@@ -198,7 +201,7 @@ impl Registry {
     pub fn load_agents(&self, session_name: &str) -> Result<Vec<Agent>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, agent_type, label, zellij_pane_id, session_name, status, created_at
-             FROM agents WHERE session_name = ?1 ORDER BY created_at"
+             FROM agents WHERE session_name = ?1 ORDER BY created_at",
         )?;
 
         let agents = stmt
@@ -239,12 +242,13 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Agent> {
     let status_str: String = row.get(5)?;
     let created_at_str: String = row.get(6)?;
 
-    let id = Uuid::parse_str(&id_str)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
+    let id = Uuid::parse_str(&id_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
             id_str.len(),
             rusqlite::types::Type::Text,
             Box::new(e),
-        ))?;
+        )
+    })?;
     let agent_type = parse_agent_type(&agent_type_str);
     let status = parse_agent_status(&status_str);
     let created_at = parse_datetime(&created_at_str)?;
@@ -263,11 +267,13 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Agent> {
 fn parse_datetime(s: &str) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.to_utc())
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
-            s.len(),
-            rusqlite::types::Type::Text,
-            Box::new(e),
-        ))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                s.len(),
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            )
+        })
 }
 
 fn parse_session_status(s: &str) -> SessionStatus {
@@ -314,12 +320,7 @@ mod tests {
     fn save_and_load_session() {
         let db = fresh_registry();
         let now = Utc::now();
-        let session = Session::new(
-            "test".into(),
-            None,
-            now,
-            SessionStatus::Running,
-        );
+        let session = Session::new("test".into(), None, now, SessionStatus::Running);
 
         db.save_session(&session).unwrap();
         let loaded = db.load_session("test").unwrap().unwrap();
@@ -338,12 +339,7 @@ mod tests {
         let db = fresh_registry();
         let now = Utc::now();
 
-        let session = Session::new(
-            "proj".into(),
-            None,
-            now,
-            SessionStatus::Running,
-        );
+        let session = Session::new("proj".into(), None, now, SessionStatus::Running);
         db.save_session(&session).unwrap();
 
         let agent = Agent::new(

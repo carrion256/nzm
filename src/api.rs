@@ -45,16 +45,26 @@ pub struct AppState {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApiEvent {
-    SessionCreated { name: String },
-    SessionDeleted { name: String },
-    SessionStatusChanged { name: String, old: String, new: String },
+    SessionCreated {
+        name: String,
+    },
+    SessionDeleted {
+        name: String,
+    },
+    SessionStatusChanged {
+        name: String,
+        old: String,
+        new: String,
+    },
     AgentStatusChanged {
         session: String,
         agent_label: String,
         old: String,
         new: String,
     },
-    Heartbeat { ts: String },
+    Heartbeat {
+        ts: String,
+    },
     PluginPaneEvent {
         event: String,
         pane_id: u32,
@@ -111,8 +121,11 @@ pub struct HealthResponse {
 
 /// `GET /health` — service health.
 async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, StatusCode> {
-    let db = Registry::open(&state.config.database_path).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let sessions = db.list_sessions().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let db =
+        Registry::open(&state.config.database_path).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let sessions = db
+        .list_sessions()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(HealthResponse {
         status: "ok".into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -125,12 +138,18 @@ async fn list_sessions(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
-    let db = Registry::open(&state.config.database_path).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut sessions = db.list_sessions().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let db =
+        Registry::open(&state.config.database_path).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut sessions = db
+        .list_sessions()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(limit) = query.limit {
         sessions.truncate(limit);
     }
-    let values: Vec<serde_json::Value> = sessions.iter().map(|s| serde_json::to_value(s).unwrap_or_default()).collect();
+    let values: Vec<serde_json::Value> = sessions
+        .iter()
+        .map(|s| serde_json::to_value(s).unwrap_or_default())
+        .collect();
     Ok(Json(values))
 }
 
@@ -139,16 +158,29 @@ async fn get_session(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
-    let db = Registry::open(&state.config.database_path)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(ApiError { error: "db unavailable".into() })))?;
-    let session = db
-        .load_session(&name)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: "db error".into() })))?;
+    let db = Registry::open(&state.config.database_path).map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError {
+                error: "db unavailable".into(),
+            }),
+        )
+    })?;
+    let session = db.load_session(&name).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: "db error".into(),
+            }),
+        )
+    })?;
     match session {
         Some(s) => Ok(Json(serde_json::to_value(s).unwrap_or_default())),
         None => Err((
             StatusCode::NOT_FOUND,
-            Json(ApiError { error: format!("session '{name}' not found") }),
+            Json(ApiError {
+                error: format!("session '{name}' not found"),
+            }),
         )),
     }
 }
@@ -165,22 +197,57 @@ async fn create_session(
 
     // Generate layout
     let layout_path = crate::layout::generate_kdl(&name, cc, cod, gmi, &state.config.layout_dir)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: e.to_string() })))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError {
+                    error: e.to_string(),
+                }),
+            )
+        })?;
 
     // Register in SQLite
-    std::fs::create_dir_all(state.config.database_path.parent().unwrap_or(std::path::Path::new(".")))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: e.to_string() })))?;
+    std::fs::create_dir_all(
+        state
+            .config
+            .database_path
+            .parent()
+            .unwrap_or(std::path::Path::new(".")),
+    )
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: e.to_string(),
+            }),
+        )
+    })?;
 
-    let db = Registry::open(&state.config.database_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: e.to_string() })))?;
+    let db = Registry::open(&state.config.database_path).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: e.to_string(),
+            }),
+        )
+    })?;
 
     let now = chrono::Utc::now();
-    let session = crate::session::Session::new(name.clone(), Some(layout_path), now, SessionStatus::Running);
-    db.save_session(&session)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: e.to_string() })))?;
+    let session =
+        crate::session::Session::new(name.clone(), Some(layout_path), now, SessionStatus::Running);
+    db.save_session(&session).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: e.to_string(),
+            }),
+        )
+    })?;
 
     // Broadcast event
-    let _ = state.event_tx.send(ApiEvent::SessionCreated { name: name.clone() });
+    let _ = state
+        .event_tx
+        .send(ApiEvent::SessionCreated { name: name.clone() });
 
     Ok((
         StatusCode::CREATED,
@@ -193,11 +260,23 @@ async fn delete_session(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    let db = Registry::open(&state.config.database_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: e.to_string() })))?;
+    let db = Registry::open(&state.config.database_path).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: e.to_string(),
+            }),
+        )
+    })?;
 
-    db.delete_session(&name)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: e.to_string() })))?;
+    db.delete_session(&name).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: e.to_string(),
+            }),
+        )
+    })?;
 
     let _ = state.event_tx.send(ApiEvent::SessionDeleted { name });
     Ok(StatusCode::NO_CONTENT)
@@ -209,24 +288,39 @@ async fn send_message(
     Path(name): Path<String>,
     Json(body): Json<SendMessageRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    let db = Registry::open(&state.config.database_path)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(ApiError { error: "db unavailable".into() })))?;
+    let db = Registry::open(&state.config.database_path).map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError {
+                error: "db unavailable".into(),
+            }),
+        )
+    })?;
 
-    let session = db
-        .load_session(&name)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: "db error".into() })))?;
+    let session = db.load_session(&name).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: "db error".into(),
+            }),
+        )
+    })?;
 
     match session {
         Some(_s) => {
             // TODO: wire to zellij action write-chars once transport is implemented
             Err((
                 StatusCode::NOT_IMPLEMENTED,
-                Json(ApiError { error: "send_message not yet wired to zellij transport".into() }),
+                Json(ApiError {
+                    error: "send_message not yet wired to zellij transport".into(),
+                }),
             ))
         }
         None => Err((
             StatusCode::NOT_FOUND,
-            Json(ApiError { error: format!("session '{name}' not found") }),
+            Json(ApiError {
+                error: format!("session '{name}' not found"),
+            }),
         )),
     }
 }
@@ -237,21 +331,49 @@ async fn create_checkpoint(
     Path(name): Path<String>,
     Json(body): Json<CreateCheckpointRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
-    let db = Registry::open(&state.config.database_path)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(ApiError { error: "db unavailable".into() })))?;
+    let db = Registry::open(&state.config.database_path).map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError {
+                error: "db unavailable".into(),
+            }),
+        )
+    })?;
 
-    let session = db
-        .load_session(&name)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: "db error".into() })))?;
+    let session = db.load_session(&name).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: "db error".into(),
+            }),
+        )
+    })?;
 
     match session {
         Some(s) => {
             let checkpoint_dir = state.config.layout_dir.join("../checkpoints");
-            std::fs::create_dir_all(&checkpoint_dir)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: e.to_string() })))?;
+            std::fs::create_dir_all(&checkpoint_dir).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiError {
+                        error: e.to_string(),
+                    }),
+                )
+            })?;
 
-            let path = crate::checkpoint::CheckpointManager::save(&s, body.label.as_deref(), &checkpoint_dir)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: e.to_string() })))?;
+            let path = crate::checkpoint::CheckpointManager::save(
+                &s,
+                body.label.as_deref(),
+                &checkpoint_dir,
+            )
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiError {
+                        error: e.to_string(),
+                    }),
+                )
+            })?;
 
             Ok(Json(serde_json::json!({
                 "checkpoint_path": path.to_string_lossy(),
@@ -260,7 +382,9 @@ async fn create_checkpoint(
         }
         None => Err((
             StatusCode::NOT_FOUND,
-            Json(ApiError { error: format!("session '{name}' not found") }),
+            Json(ApiError {
+                error: format!("session '{name}' not found"),
+            }),
         )),
     }
 }
@@ -270,14 +394,28 @@ async fn list_agents(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, Json<ApiError>)> {
-    let db = Registry::open(&state.config.database_path)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(ApiError { error: "db unavailable".into() })))?;
+    let db = Registry::open(&state.config.database_path).map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError {
+                error: "db unavailable".into(),
+            }),
+        )
+    })?;
 
-    let agents = db
-        .load_agents(&name)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: "db error".into() })))?;
+    let agents = db.load_agents(&name).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: "db error".into(),
+            }),
+        )
+    })?;
 
-    let values: Vec<serde_json::Value> = agents.iter().map(|a| serde_json::to_value(a).unwrap_or_default()).collect();
+    let values: Vec<serde_json::Value> = agents
+        .iter()
+        .map(|a| serde_json::to_value(a).unwrap_or_default())
+        .collect();
     Ok(Json(values))
 }
 
@@ -286,7 +424,9 @@ async fn list_agents(
 // ---------------------------------------------------------------------------
 
 /// `GET /events` — server-sent events stream.
-async fn sse_events(State(state): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn sse_events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut rx = state.event_tx.subscribe();
 
     let stream = async_stream::stream! {
@@ -349,10 +489,7 @@ async fn plugin_event(
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .route("/sessions", get(list_sessions).post(create_session))
-        .route(
-            "/sessions/{name}",
-            get(get_session).delete(delete_session),
-        )
+        .route("/sessions/{name}", get(get_session).delete(delete_session))
         .route("/sessions/{name}/message", post(send_message))
         .route("/sessions/{name}/checkpoint", post(create_checkpoint))
         .route("/sessions/{name}/agents", get(list_agents))
@@ -397,10 +534,10 @@ pub async fn serve(config: &Config, port: u16) -> color_eyre::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::Session;
     use crate::agent::Agent;
+    use crate::session::Session;
     use axum::body::Body;
-    use axum::http::{Request, Method};
+    use axum::http::{Method, Request};
     use chrono::Utc;
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -516,7 +653,12 @@ mod tests {
         let state = test_state();
 
         let db = Registry::open(&state.config.database_path).unwrap();
-        let session = Session::new("agent-test".into(), None, Utc::now(), SessionStatus::Running);
+        let session = Session::new(
+            "agent-test".into(),
+            None,
+            Utc::now(),
+            SessionStatus::Running,
+        );
         db.save_session(&session).unwrap();
         drop(db);
 
@@ -564,7 +706,9 @@ mod tests {
 
     #[test]
     fn api_event_serializes_with_tag() {
-        let event = ApiEvent::SessionCreated { name: "test".into() };
+        let event = ApiEvent::SessionCreated {
+            name: "test".into(),
+        };
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains("\"type\":\"session_created\""));
         assert!(json.contains("\"name\":\"test\""));

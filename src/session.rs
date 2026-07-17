@@ -18,9 +18,7 @@ use crate::zellij::{ZellijClient, ZellijError};
 // ---------------------------------------------------------------------------
 
 /// Lifecycle status of a managed session.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display)]
 #[serde(rename_all = "PascalCase")]
 pub enum SessionStatus {
     Running,
@@ -119,12 +117,7 @@ mod tests {
     #[test]
     fn session_new() {
         let now = Utc::now();
-        let session = Session::new(
-            "test-session".into(),
-            None,
-            now,
-            SessionStatus::Running,
-        );
+        let session = Session::new("test-session".into(), None, now, SessionStatus::Running);
         assert_eq!(session.name, "test-session");
         assert!(session.agents.is_empty());
         assert!(session.layout_path.is_none());

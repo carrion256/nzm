@@ -167,10 +167,7 @@ impl NzmCapture {
                 event_type, pane_id, code
             )
         } else {
-            format!(
-                r#"{{"event":"{}","pane_id":{}}}"#,
-                event_type, pane_id
-            )
+            format!(r#"{{"event":"{}","pane_id":{}}}"#, event_type, pane_id)
         };
 
         let mut headers = BTreeMap::new();

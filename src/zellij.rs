@@ -49,11 +49,7 @@ impl ZellijClient {
     /// Start a new zellij session, optionally using the given KDL layout.
     ///
     /// Translates to `zellij --session <name> [--layout <path>]`.
-    pub fn create_session(
-        &self,
-        _name: &str,
-        _layout_path: Option<&Path>,
-    ) -> Result<()> {
+    pub fn create_session(&self, _name: &str, _layout_path: Option<&Path>) -> Result<()> {
         // TODO: Phase 1 — shell out to `zellij --session <name>`
         Ok(())
     }

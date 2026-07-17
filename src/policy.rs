@@ -110,9 +110,9 @@ impl SafetyPolicy {
 
     /// Check whether a session name is protected by policy patterns.
     pub fn is_protected(&self, session_name: &str) -> bool {
-        self.protected_patterns.iter().any(|pattern| {
-            glob_match(pattern, session_name)
-        })
+        self.protected_patterns
+            .iter()
+            .any(|pattern| glob_match(pattern, session_name))
     }
 
     /// Confirm a destructive action with the user interactively.
@@ -149,9 +149,7 @@ impl SafetyPolicy {
 
         // Check protected patterns.
         if self.is_protected(target) {
-            eprintln!(
-                "⚠️  Session '{target}' is protected by policy. Use --force to override."
-            );
+            eprintln!("⚠️  Session '{target}' is protected by policy. Use --force to override.");
             return Err(PolicyError::Cancelled);
         }
 
@@ -159,7 +157,9 @@ impl SafetyPolicy {
         let prompt = match action {
             DestructiveAction::KillSession => format!("Kill session '{target}'? [y/N] "),
             DestructiveAction::KillAll => "Kill ALL sessions? [y/N] ".to_string(),
-            DestructiveAction::DeleteSession => format!("Delete session '{target}' from registry? [y/N] "),
+            DestructiveAction::DeleteSession => {
+                format!("Delete session '{target}' from registry? [y/N] ")
+            }
         };
 
         eprint!("{prompt}");
@@ -235,9 +235,10 @@ mod tests {
     #[test]
     fn force_bypasses_confirmation() {
         let p = SafetyPolicy::default();
-        assert!(p
-            .confirm(DestructiveAction::KillSession, "test", true, false)
-            .is_ok());
+        assert!(
+            p.confirm(DestructiveAction::KillSession, "test", true, false)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -256,9 +257,10 @@ mod tests {
     fn robot_bypass_when_configured() {
         let mut p = SafetyPolicy::default();
         p.robot_bypasses_confirmations = true;
-        assert!(p
-            .confirm(DestructiveAction::KillSession, "test", false, true)
-            .is_ok());
+        assert!(
+            p.confirm(DestructiveAction::KillSession, "test", false, true)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -270,9 +272,10 @@ mod tests {
             Err(PolicyError::Cancelled)
         ));
         // Force overrides.
-        assert!(p
-            .confirm(DestructiveAction::KillSession, "prod-api", true, false)
-            .is_ok());
+        assert!(
+            p.confirm(DestructiveAction::KillSession, "prod-api", true, false)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -280,7 +283,10 @@ mod tests {
         let p = SafetyPolicy::default();
         assert!(p.validate_kill_count(5).is_ok());
         assert!(p.validate_kill_count(10).is_ok());
-        assert!(matches!(p.validate_kill_count(11), Err(PolicyError::Cancelled)));
+        assert!(matches!(
+            p.validate_kill_count(11),
+            Err(PolicyError::Cancelled)
+        ));
     }
 
     #[test]
@@ -300,8 +306,9 @@ mod tests {
         let mut p = SafetyPolicy::default();
         p.require_kill_confirmation = false;
         // Should succeed without stdin since confirmation is disabled.
-        assert!(p
-            .confirm(DestructiveAction::KillSession, "test", false, false)
-            .is_ok());
+        assert!(
+            p.confirm(DestructiveAction::KillSession, "test", false, false)
+                .is_ok()
+        );
     }
 }

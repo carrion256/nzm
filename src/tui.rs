@@ -6,11 +6,11 @@
 
 use chrono::Utc;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use ratatui::Frame;
 
 use crate::agent::{AgentStatus, AgentType};
 use crate::checkpoint::CheckpointManager;
@@ -105,8 +105,7 @@ impl App {
     pub fn checkpoint_selected(&mut self) -> color_eyre::Result<()> {
         if let Some(session) = self.selected_session() {
             std::fs::create_dir_all(&self.checkpoint_dir)?;
-            let path =
-                CheckpointManager::save(session, None, &self.checkpoint_dir)?;
+            let path = CheckpointManager::save(session, None, &self.checkpoint_dir)?;
             self.status_msg = format!("Checkpoint saved: {}", path.display());
         }
         Ok(())
@@ -128,9 +127,9 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),  // title bar
-            Constraint::Min(5),     // main body
-            Constraint::Length(1),  // status bar
+            Constraint::Length(1), // title bar
+            Constraint::Min(5),    // main body
+            Constraint::Length(1), // status bar
         ])
         .split(frame.area());
 
@@ -152,10 +151,7 @@ fn render_title_bar(frame: &mut Frame, area: Rect) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            " Named Zellij Manager ",
-            Style::default().fg(Color::Cyan),
-        ),
+        Span::styled(" Named Zellij Manager ", Style::default().fg(Color::Cyan)),
         Span::styled(
             format!(" v{}", env!("CARGO_PKG_VERSION")),
             Style::default().fg(Color::DarkGray),
@@ -206,11 +202,7 @@ fn render_session_list(app: &mut App, frame: &mut Frame, area: Rect) {
         })
         .collect();
 
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::RIGHT)
-            .title(" Sessions "),
-    );
+    let list = List::new(items).block(Block::default().borders(Borders::RIGHT).title(" Sessions "));
 
     // We need a ListState for rendering, but it's consumed each frame.
     // Create a local one.
@@ -226,7 +218,9 @@ fn render_detail_panel(app: &mut App, frame: &mut Frame, area: Rect) {
         .split(area);
 
     // Session metadata
-    let meta_block = Block::default().title(" Session Info ").borders(Borders::BOTTOM);
+    let meta_block = Block::default()
+        .title(" Session Info ")
+        .borders(Borders::BOTTOM);
     let meta_inner = meta_block.inner(inner[0]);
     frame.render_widget(meta_block, inner[0]);
 
@@ -275,10 +269,7 @@ fn render_detail_panel(app: &mut App, frame: &mut Frame, area: Rect) {
                         ),
                         Span::styled(type_str, Style::default().add_modifier(Modifier::BOLD)),
                         Span::raw(format!("{:<16}", a.label)),
-                        Span::styled(
-                            pane_str,
-                            Style::default().fg(Color::DarkGray),
-                        ),
+                        Span::styled(pane_str, Style::default().fg(Color::DarkGray)),
                     ])
                 })
                 .collect()
@@ -296,9 +287,7 @@ fn render_detail_panel(app: &mut App, frame: &mut Frame, area: Rect) {
 
 fn render_status_bar(app: &App, frame: &mut Frame, area: Rect) {
     let shortcuts = match app.mode {
-        Mode::Normal => {
-            " ↑/↓:nav  Enter:attach  d:kill  r:refresh  s:checkpoint  ?:help  q:quit"
-        }
+        Mode::Normal => " ↑/↓:nav  Enter:attach  d:kill  r:refresh  s:checkpoint  ?:help  q:quit",
         Mode::Help => " Esc/?:close help",
         Mode::ConfirmKill => " y:confirm  n:cancel",
     };
@@ -427,10 +416,7 @@ pub fn run_dashboard(config: &Config) -> color_eyre::Result<()> {
     result
 }
 
-fn run(
-    mut terminal: ratatui::DefaultTerminal,
-    config: &Config,
-) -> color_eyre::Result<()> {
+fn run(mut terminal: ratatui::DefaultTerminal, config: &Config) -> color_eyre::Result<()> {
     let mut app = App::new(config)?;
 
     loop {
@@ -571,7 +557,8 @@ mod tests {
         std::fs::create_dir_all(&db_dir).ok();
         let db_path = db_dir.join("test.db");
         let db = Registry::open(&db_path).unwrap();
-        db.save_session(&session_with_agents("test-session")).unwrap();
+        db.save_session(&session_with_agents("test-session"))
+            .unwrap();
         drop(db);
 
         let mut custom_config = config;
@@ -661,7 +648,12 @@ mod tests {
     #[test]
     fn mode_transitions() {
         let mut app = App {
-            sessions: vec![Session::new("x".into(), None, Utc::now(), SessionStatus::Running)],
+            sessions: vec![Session::new(
+                "x".into(),
+                None,
+                Utc::now(),
+                SessionStatus::Running,
+            )],
             selected: 0,
             mode: Mode::Normal,
             status_msg: String::new(),

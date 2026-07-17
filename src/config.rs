@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use color_eyre::eyre::{self, bail, Context};
+use color_eyre::eyre::{self, Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::info;
@@ -343,9 +343,7 @@ pub fn dispatch(command: Commands) -> color_eyre::Result<()> {
 
         Commands::Kill { name } => dispatch_kill(&name),
 
-        Commands::Attach { name } => {
-            stub_command("attach", Some(&name))
-        }
+        Commands::Attach { name } => stub_command("attach", Some(&name)),
 
         Commands::Send {
             name,
@@ -356,9 +354,7 @@ pub fn dispatch(command: Commands) -> color_eyre::Result<()> {
             stub_command("send", None)
         }
 
-        Commands::Interrupt { name } => {
-            stub_command("interrupt", Some(&name))
-        }
+        Commands::Interrupt { name } => stub_command("interrupt", Some(&name)),
 
         Commands::Layout { command } => dispatch_layout(command),
 
@@ -408,10 +404,8 @@ fn dispatch_spawn(
     info!("Spawning session '{name}' (cc={cc}, cod={cod}, gmi={gmi})");
 
     // 1. Generate KDL layout file.
-    let layout_path =
-        layout::generate_kdl(name, cc, cod, gmi, &config.layout_dir).with_context(|| {
-            format!("Failed to generate layout for session '{name}'")
-        })?;
+    let layout_path = layout::generate_kdl(name, cc, cod, gmi, &config.layout_dir)
+        .with_context(|| format!("Failed to generate layout for session '{name}'"))?;
 
     info!("Generated layout at {}", layout_path.display());
 
@@ -423,8 +417,8 @@ fn dispatch_spawn(
 
     // 3. Register session + agents in the SQLite registry.
     std::fs::create_dir_all(config.database_path.parent().unwrap_or(Path::new(".")))?;
-    let db = Registry::open(&config.database_path)
-        .with_context(|| "Failed to open session registry")?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
 
     let session = Session::new(
         name.to_string(),
@@ -448,12 +442,15 @@ fn dispatch_spawn(
             AgentStatus::Idle,
             now,
         );
-        db.save_agent(&agent)
-            .with_context(|| format!("Failed to save agent '{}' for session '{name}'", slot.label))?;
+        db.save_agent(&agent).with_context(|| {
+            format!("Failed to save agent '{}' for session '{name}'", slot.label)
+        })?;
     }
 
     if let Some(label) = label {
-        println!("Spawned session '{name}' [label={label}] with {cc} cc + {cod} cod + {gmi} gmi pane(s)");
+        println!(
+            "Spawned session '{name}' [label={label}] with {cc} cc + {cod} cod + {gmi} gmi pane(s)"
+        );
     } else {
         println!("Spawned session '{name}' with {cc} cc + {cod} cod + {gmi} gmi pane(s)");
     }
@@ -465,8 +462,8 @@ fn dispatch_spawn(
 fn dispatch_list() -> color_eyre::Result<()> {
     let config = Config::load()?;
 
-    let db = Registry::open(&config.database_path)
-        .with_context(|| "Failed to open session registry")?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
 
     let registered = db
         .list_sessions()
@@ -491,9 +488,21 @@ fn dispatch_list() -> color_eyre::Result<()> {
     for s in &registered {
         let running = live.iter().any(|n| n == &s.name);
         let status = if running { "running" } else { "stopped" };
-        let cc_count = s.agents.iter().filter(|a| a.agent_type == AgentType::ClaudeCode).count();
-        let cod_count = s.agents.iter().filter(|a| a.agent_type == AgentType::Codex).count();
-        let gmi_count = s.agents.iter().filter(|a| a.agent_type == AgentType::Gemini).count();
+        let cc_count = s
+            .agents
+            .iter()
+            .filter(|a| a.agent_type == AgentType::ClaudeCode)
+            .count();
+        let cod_count = s
+            .agents
+            .iter()
+            .filter(|a| a.agent_type == AgentType::Codex)
+            .count();
+        let gmi_count = s
+            .agents
+            .iter()
+            .filter(|a| a.agent_type == AgentType::Gemini)
+            .count();
         println!(
             "{:<24} {:<12} {:<6} {:<6} {:<6}",
             s.name, status, cc_count, cod_count, gmi_count
@@ -512,8 +521,8 @@ fn dispatch_list() -> color_eyre::Result<()> {
 fn dispatch_status(name: &str) -> color_eyre::Result<()> {
     let config = Config::load()?;
 
-    let db = Registry::open(&config.database_path)
-        .with_context(|| "Failed to open session registry")?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
 
     let s = db
         .load_session(name)
@@ -562,8 +571,8 @@ fn dispatch_kill(name: &str) -> color_eyre::Result<()> {
     }
 
     // 2. Remove from the registry.
-    let db = Registry::open(&config.database_path)
-        .with_context(|| "Failed to open session registry")?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
 
     db.delete_session(name)
         .with_context(|| format!("Failed to deregister session '{name}'"))?;
@@ -594,7 +603,12 @@ fn dispatch_layout(command: LayoutCommands) -> color_eyre::Result<()> {
                 println!("No layout templates found in {}", dir.display());
             } else {
                 for e in &entries {
-                    let name = e.path().file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                    let name = e
+                        .path()
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
                     println!("  {name}");
                 }
             }
@@ -636,8 +650,8 @@ fn dispatch_robot(command: RobotCommands) -> color_eyre::Result<()> {
 /// Handle `--robot-status` / `robot status` — machine-readable session list.
 pub fn robot_status() -> color_eyre::Result<()> {
     let config = Config::load()?;
-    let db = Registry::open(&config.database_path)
-        .with_context(|| "Failed to open session registry")?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
     let sessions = db
         .list_sessions()
         .with_context(|| "Failed to query registered sessions")?;
@@ -681,8 +695,8 @@ pub fn robot_status() -> color_eyre::Result<()> {
 /// Handle `--robot-snapshot` / `robot snapshot` — full state dump.
 pub fn robot_snapshot() -> color_eyre::Result<()> {
     let config = Config::load()?;
-    let db = Registry::open(&config.database_path)
-        .with_context(|| "Failed to open session registry")?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
     let sessions = db
         .list_sessions()
         .with_context(|| "Failed to query registered sessions")?;

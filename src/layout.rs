@@ -474,11 +474,8 @@ mod tests {
 
     #[rstest]
     fn agent_slot_with_overrides() {
-        let slot = AgentSlot::with_overrides(
-            AgentType::Shell,
-            "operator".into(),
-            "bash --norc".into(),
-        );
+        let slot =
+            AgentSlot::with_overrides(AgentType::Shell, "operator".into(), "bash --norc".into());
         assert_eq!(slot.label, "operator");
         assert_eq!(slot.command, "bash --norc");
     }
@@ -500,7 +497,10 @@ mod tests {
 
         let open = kdl.matches('{').count();
         let close = kdl.matches('}').count();
-        assert_eq!(open, close, "unbalanced braces: {open} open vs {close} close");
+        assert_eq!(
+            open, close,
+            "unbalanced braces: {open} open vs {close} close"
+        );
     }
 
     /// Verify that Claude panes include the --dangerously-skip-permissions arg.

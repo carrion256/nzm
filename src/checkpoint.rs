@@ -126,10 +126,7 @@ impl CheckpointManager {
     /// Deserializes the session (and its agents) from the checkpoint and
     /// persists them via the registry's `save_session` and `save_agent`
     /// methods.
-    pub fn restore_into_registry(
-        checkpoint: &Checkpoint,
-        registry: &Registry,
-    ) -> Result<()> {
+    pub fn restore_into_registry(checkpoint: &Checkpoint, registry: &Registry) -> Result<()> {
         let session: Session = serde_json::from_str(&checkpoint.serialized_state)?;
 
         registry.save_session(&session)?;
@@ -159,10 +156,7 @@ impl CheckpointManager {
                 continue;
             }
 
-            let filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
+            let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !filename.ends_with(".checkpoint.json") {
                 continue;
             }
@@ -209,23 +203,12 @@ mod tests {
             AgentStatus::Idle,
             now,
         );
-        Session::new(
-            name.into(),
-            None,
-            now,
-            SessionStatus::Running,
-        )
-        .clone_with_agents(vec![agent])
+        Session::new(name.into(), None, now, SessionStatus::Running).clone_with_agents(vec![agent])
     }
 
     /// Helper: create a sample session without agents.
     fn bare_session(name: &str) -> Session {
-        Session::new(
-            name.into(),
-            None,
-            Utc::now(),
-            SessionStatus::Stopped,
-        )
+        Session::new(name.into(), None, Utc::now(), SessionStatus::Stopped)
     }
 
     // Small helper because Session::new from derive-new doesn't let us pass agents directly
@@ -296,8 +279,7 @@ mod tests {
         let path = CheckpointManager::save(&session, None, dir.path()).unwrap();
 
         let checkpoint = CheckpointManager::load(&path).unwrap();
-        let restored: Session =
-            serde_json::from_str(&checkpoint.serialized_state).unwrap();
+        let restored: Session = serde_json::from_str(&checkpoint.serialized_state).unwrap();
 
         assert_eq!(restored.name, "with-agents");
         assert_eq!(restored.agents.len(), 1);

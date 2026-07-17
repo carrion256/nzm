@@ -294,7 +294,9 @@ mod tests {
             })
             .unwrap();
 
-        audit.append(&AuditEvent::new(EventType::AgentStopped)).unwrap();
+        audit
+            .append(&AuditEvent::new(EventType::AgentStopped))
+            .unwrap();
 
         audit
             .append(&AuditEvent {
@@ -306,7 +308,11 @@ mod tests {
 
         let started = audit.query_by_type(&EventType::AgentStarted, 10).unwrap();
         assert_eq!(started.len(), 2);
-        assert!(started.iter().all(|e| e.event_type == EventType::AgentStarted));
+        assert!(
+            started
+                .iter()
+                .all(|e| e.event_type == EventType::AgentStarted)
+        );
 
         let stopped = audit.query_by_type(&EventType::AgentStopped, 10).unwrap();
         assert_eq!(stopped.len(), 1);
@@ -318,7 +324,9 @@ mod tests {
         let audit = AuditLog::new(&reg);
 
         for _ in 0..5 {
-            audit.append(&AuditEvent::new(EventType::MessageSent)).unwrap();
+            audit
+                .append(&AuditEvent::new(EventType::MessageSent))
+                .unwrap();
         }
 
         let limited = audit.query(None, 3).unwrap();
@@ -393,7 +401,9 @@ mod tests {
         let audit = AuditLog::new(&reg);
 
         // Event with no session and no payload — both NULL-able.
-        audit.append(&AuditEvent::new(EventType::MessageSent)).unwrap();
+        audit
+            .append(&AuditEvent::new(EventType::MessageSent))
+            .unwrap();
 
         let events = audit.query(None, 10).unwrap();
         assert_eq!(events.len(), 1);
