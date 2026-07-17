@@ -79,4 +79,4 @@ The public CI runs formatting, Clippy with warnings denied, workspace tests, and
 
 ## License
 
-MIT. See `LICENSE`.
+GNU Affero General Public License v3.0 or later. See `LICENSE`.

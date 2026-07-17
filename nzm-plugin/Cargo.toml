@@ -3,7 +3,7 @@ name = "nzm-plugin"
 version = "0.1.0"
 edition = "2021"
 description = "NZM WASM plugin for Zellij — push-based pane event streaming"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 repository = "https://github.com/carrion256/nzm"
 
 [lib]

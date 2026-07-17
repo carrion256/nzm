@@ -14,4 +14,4 @@ cargo build -p nzm-plugin --target wasm32-wasip1 --release
 
 Keep changes focused, add tests for behavior changes, and document any user-facing CLI or API changes.
 
-By contributing, you agree that your contribution is licensed under the MIT License.
+By contributing, you agree that your contribution is licensed under the GNU Affero General Public License v3.0 or later.
