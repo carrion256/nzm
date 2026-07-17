@@ -1,0 +1,82 @@
+# NZM — Named Zellij Manager
+
+NZM is a local Rust control plane for running coding agents in named Zellij sessions. It generates KDL layouts, tracks sessions and panes in SQLite, exposes machine-readable JSON, serves a REST/SSE API, and includes a Ratatui dashboard plus an optional Zellij WASM plugin.
+
+## Requirements
+
+Install Rust 1.85 or newer, Zellij 0.40 or newer, and whichever agent CLIs you intend to launch. NZM currently recognizes Claude Code, Codex, Gemini, and shell panes.
+
+## Build and test
+
+```bash
+cargo build --release
+cargo test --workspace
+```
+
+The binary is written to `target/release/nzm`.
+
+## Basic usage
+
+```bash
+# Create a session with two Claude Code panes and one Codex pane
+nzm spawn example --cc 2 --cod 1
+
+# Inspect and manage sessions
+nzm list
+nzm status example
+nzm attach example
+nzm kill example
+
+# Generate a reusable layout
+nzm layout generate --cc 2 --cod 1 --gmi 0
+
+# Machine-readable state
+nzm --robot-status
+nzm --robot-snapshot
+nzm robot capabilities
+
+# Interactive dashboard and HTTP API
+nzm dashboard
+nzm serve --port 7337
+```
+
+Run `nzm --help` or `nzm <command> --help` for the exact interface supported by your build.
+
+## Configuration
+
+NZM reads `~/.config/nzm/config.toml`. Defaults work without a configuration file. State is stored under `~/.local/share/nzm/`, and generated layouts are stored under `~/.config/nzm/layouts/`.
+
+Example:
+
+```toml
+database_path = "/home/me/.local/share/nzm/nzm.db"
+layout_dir = "/home/me/.config/nzm/layouts"
+
+[defaults]
+cc = 1
+cod = 0
+gmi = 0
+```
+
+## HTTP API
+
+Start the server with `nzm serve --port 7337`. The current API provides health, session, agent, checkpoint, plugin-event, and SSE endpoints under `/health`, `/api/v1`, and `/events`.
+
+## Zellij plugin
+
+The optional plugin forwards pane lifecycle events to NZM's HTTP API.
+
+```bash
+rustup target add wasm32-wasip1
+cargo build -p nzm-plugin --target wasm32-wasip1 --release
+```
+
+See `nzm-plugin/install.sh` for local installation.
+
+## Development
+
+The public CI runs formatting, Clippy with warnings denied, workspace tests, and a WASM plugin build on GitHub-hosted `ubuntu-latest` runners. See `CONTRIBUTING.md` and `SECURITY.md`.
+
+## License
+
+MIT. See `LICENSE`.
