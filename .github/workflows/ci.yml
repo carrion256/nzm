@@ -13,22 +13,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.86.0
+      - uses: dtolnay/rust-toolchain@1.88.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Format
-        run: cargo +1.86.0 fmt --all --check
+        run: cargo +1.88.0 fmt --all --check
       - name: Clippy
-        run: cargo +1.86.0 clippy -p nzm --all-targets
+        run: cargo +1.88.0 clippy -p nzm --all-targets
       - name: Test
-        run: cargo +1.86.0 test --workspace
+        run: cargo +1.88.0 test --workspace
 
   wasm-plugin:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.86.0
+      - uses: dtolnay/rust-toolchain@1.88.0
         with:
           targets: wasm32-wasip1
       - uses: Swatinem/rust-cache@v2
