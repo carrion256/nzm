@@ -382,6 +382,7 @@ fn agent_status_color(status: AgentStatus) -> Color {
         AgentStatus::Waiting => Color::Blue,
         AgentStatus::Error => Color::Red,
         AgentStatus::Unknown => Color::DarkGray,
+        AgentStatus::Stopped => Color::Red,
     }
 }
 
@@ -392,6 +393,7 @@ fn agent_status_icon(status: AgentStatus) -> &'static str {
         AgentStatus::Waiting => "◔",
         AgentStatus::Error => "✖",
         AgentStatus::Unknown => "?",
+        AgentStatus::Stopped => "×",
     }
 }
 

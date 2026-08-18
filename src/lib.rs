@@ -11,5 +11,7 @@ pub mod config;
 pub mod layout;
 pub mod registry;
 pub mod session;
+mod sync;
 pub mod tui;
+
 pub mod zellij;

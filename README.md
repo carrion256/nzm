@@ -35,6 +35,9 @@ nzm --robot-status
 nzm --robot-snapshot
 nzm robot capabilities
 
+# Reconcile the registry with live zellij state (e.g. after a manual kill)
+nzm sync
+
 # Interactive dashboard and HTTP API
 nzm dashboard
 nzm serve --port 7337

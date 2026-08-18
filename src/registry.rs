@@ -87,14 +87,21 @@ impl Registry {
     // Session CRUD
     // -----------------------------------------------------------------------
 
-    /// Insert or replace a session record.
+    /// Insert a session record, or update its mutable fields if it exists.
     ///
     /// This persists the session metadata **without** its in-memory `agents`
     /// list.  Use [`Registry::save_agent`] to persist individual agents.
+    ///
+    /// `INSERT OR REPLACE` would delete the row and cascade-wipe existing
+    /// agents, so this upserts instead.
     pub fn save_session(&self, session: &Session) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO sessions (name, layout_path, status, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO sessions (name, layout_path, status, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                 layout_path = excluded.layout_path,
+                 status = excluded.status,
+                 created_at = excluded.created_at",
             params![
                 session.name,
                 session
@@ -283,6 +290,7 @@ fn parse_agent_status(s: &str) -> AgentStatus {
         "Busy" => AgentStatus::Busy,
         "Waiting" => AgentStatus::Waiting,
         "Error" => AgentStatus::Error,
+        "Stopped" => AgentStatus::Stopped,
         _ => AgentStatus::Unknown,
     }
 }
@@ -348,6 +356,39 @@ mod tests {
         let loaded = db.load_session("proj").unwrap().unwrap();
         assert_eq!(loaded.agents.len(), 1);
         assert_eq!(loaded.agents[0].agent_type, AgentType::ClaudeCode);
+        assert_eq!(loaded.agents[0].zellij_pane_id, Some(42));
+    }
+
+    #[test]
+    fn save_session_update_keeps_agents() {
+        let db = fresh_registry();
+        let now = Utc::now();
+        let session = Session::new("proj".into(), None, now, SessionStatus::Running);
+        db.save_session(&session).unwrap();
+        let agent = Agent::new(
+            Uuid::new_v4(),
+            AgentType::ClaudeCode,
+            "backend".into(),
+            Some(42),
+            "proj".into(),
+            AgentStatus::Idle,
+            now,
+        );
+        db.save_agent(&agent).unwrap();
+
+        // Updating an existing session must not cascade-wipe its agents.
+        db.save_session(&Session::new(
+            "proj".into(),
+            Some("layout.kdl".into()),
+            now,
+            SessionStatus::Stopped,
+        ))
+        .unwrap();
+
+        let loaded = db.load_session("proj").unwrap().unwrap();
+        assert_eq!(loaded.status, SessionStatus::Stopped);
+        assert_eq!(loaded.agents.len(), 1);
+        assert_eq!(loaded.agents[0].status, AgentStatus::Idle);
         assert_eq!(loaded.agents[0].zellij_pane_id, Some(42));
     }
 

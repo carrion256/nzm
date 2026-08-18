@@ -105,6 +105,9 @@ pub enum Commands {
         name: String,
     },
 
+    /// Reconcile the registry with live zellij state.
+    Sync,
+
     /// Manage layout templates.
     Layout {
         #[command(subcommand)]
@@ -345,6 +348,8 @@ pub fn dispatch(command: Commands) -> color_eyre::Result<()> {
         } => dispatch_send(&name, agent.as_deref(), &message),
 
         Commands::Interrupt { name } => dispatch_interrupt(&name),
+
+        Commands::Sync => dispatch_sync(),
 
         Commands::Layout { command } => dispatch_layout(command),
 
@@ -674,6 +679,57 @@ fn dispatch_kill(name: &str) -> color_eyre::Result<()> {
         .with_context(|| format!("Failed to deregister session '{name}'"))?;
 
     println!("Killed session '{name}'.");
+    Ok(())
+}
+
+/// **sync** — reconcile the registry with live zellij state.
+fn dispatch_sync() -> color_eyre::Result<()> {
+    let config = Config::load()?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
+
+    let report = crate::sync::sync_registry(&db, &ZellijClient::new())?;
+
+    if report.sessions_checked == 0 {
+        println!("No registered sessions to reconcile.");
+        return Ok(());
+    }
+
+    for name in &report.sessions_stopped {
+        println!("Session '{name}': marked stopped (no longer running in zellij).");
+    }
+    for name in &report.sessions_recovered {
+        println!("Session '{name}': observed running again, restored.");
+    }
+    if report.agents_stopped > 0 {
+        println!(
+            "Marked {} agent(s) stopped (pane no longer present).",
+            report.agents_stopped
+        );
+    }
+    if report.agents_recovered > 0 {
+        println!(
+            "Restored {} agent(s) to idle (pane present again).",
+            report.agents_recovered
+        );
+    }
+    if report.panes_rebound > 0 {
+        println!(
+            "Rebound {} pane binding(s) from live pane titles.",
+            report.panes_rebound
+        );
+    }
+    if report.sessions_stopped.is_empty()
+        && report.sessions_recovered.is_empty()
+        && report.agents_stopped == 0
+        && report.agents_recovered == 0
+        && report.panes_rebound == 0
+    {
+        println!(
+            "Registry is consistent with zellij ({} session(s) checked).",
+            report.sessions_checked
+        );
+    }
     Ok(())
 }
 

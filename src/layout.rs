@@ -82,9 +82,17 @@ pub struct LayoutGenerator;
 impl LayoutGenerator {
     /// Generate a KDL layout string from the given configuration.
     ///
-    /// The output is a valid Zellij layout with a single tab containing
-    /// one pane per agent in the order they appear in `config.agents`.
-    /// A `focus=true` attribute is set on the first pane.
+    /// The output is a valid Zellij layout with a single tab containing a
+    /// leading scratch shell pane followed by one pane per agent in the
+    /// order they appear in `config.agents`.
+    ///
+    /// The scratch pane occupies zellij pane id 0, which cannot receive
+    /// targeted CLI writes in a newly-created detached session (verified
+    /// empirically against zellij 0.44.3: `-p 0` is silently dropped while
+    /// ids >= 1 deliver). Keeping id 0 on an unregistered scratch shell
+    /// guarantees every agent pane binds to an addressable id.
+    ///
+    /// A `focus=true` attribute is set on the first agent pane.
     pub fn generate(config: &LayoutConfig) -> Result<String> {
         if config.session_name.is_empty() {
             return Err(LayoutError::EmptySessionName);
@@ -99,6 +107,13 @@ impl LayoutGenerator {
 
         kdl.push_str("layout {\n");
         kdl.push_str("    tab {\n");
+
+        // Unregistered scratch shell. No agent label, no registry row.
+        let (scratch_cmd, _) = Self::split_command(AgentType::Shell.startup_command());
+        kdl.push_str(&format!(
+            "        pane name=\"scratch\" {{\n            command \"{}\"\n        }}\n",
+            escape_kdl_string(&scratch_cmd),
+        ));
 
         for (i, agent) in config.agents.iter().enumerate() {
             let focus = if i == 0 { " focus=true" } else { "" };
@@ -288,20 +303,20 @@ mod tests {
         assert!(kdl.contains("codex"));
         assert!(kdl.contains("gemini"));
         assert!(kdl.contains("zsh"));
-
-        // Only first pane gets focus
+        // First agent pane gets focus (scratch pane stays unfocused)
         assert_eq!(
             kdl.matches("focus=true").count(),
             1,
             "exactly one pane should have focus=true"
         );
 
-        // Count panes
+        // Count panes: 4 agents + 1 scratch shell
         assert_eq!(
             kdl.matches("pane name=").count(),
-            4,
-            "should have exactly 4 panes"
+            5,
+            "should have exactly 5 panes"
         );
+        assert!(kdl.contains("scratch"));
     }
 
     // -- Error cases -------------------------------------------------------
@@ -380,9 +395,8 @@ mod tests {
         let config = default_layout("full", 3, 2, 1);
         let kdl = LayoutGenerator::generate(&config).unwrap();
         assert!(kdl.contains("layout {"));
-        assert!(kdl.contains("tab {"));
-        // 3 claude + 2 codex + 1 gemini + 1 shell = 7 panes
-        assert_eq!(kdl.matches("pane name=").count(), 7);
+        // 3 claude + 2 codex + 1 gemini + 1 shell + 1 scratch = 8 panes
+        assert_eq!(kdl.matches("pane name=").count(), 8);
     }
 
     // -- save_layout tests --------------------------------------------------

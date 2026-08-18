@@ -71,6 +71,8 @@ pub enum AgentStatus {
     Waiting,
     Error,
     Unknown,
+    /// The agent's pane is gone (closed, or the session died outside NZM).
+    Stopped,
 }
 
 // ---------------------------------------------------------------------------
