@@ -9,7 +9,7 @@ readme = "README.md"
 rust-version = "1.85"
 
 [workspace]
-members = [".", "nzm-plugin"]
+members = ["."]
 resolver = "3"
 
 [[bin]]
@@ -45,7 +45,7 @@ derive_more = { version = "2", features = ["display"] }
 derive-new = "0.7"
 
 # Async
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 futures-core = "0.3"
 
 # TOML config parsing

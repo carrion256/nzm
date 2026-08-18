@@ -737,36 +737,62 @@ fn dispatch_sync() -> color_eyre::Result<()> {
         return Ok(());
     }
 
-    for name in &report.sessions_stopped {
-        println!("Session '{name}': marked stopped (no longer running in zellij).");
+    for change in report
+        .session_changes
+        .iter()
+        .filter(|c| c.new == SessionStatus::Stopped)
+    {
+        println!(
+            "Session '{}': marked stopped (no longer running in zellij).",
+            change.name
+        );
     }
-    for name in &report.sessions_recovered {
-        println!("Session '{name}': observed running again, restored.");
+    for change in report
+        .session_changes
+        .iter()
+        .filter(|c| c.new == SessionStatus::Running)
+    {
+        println!(
+            "Session '{}': observed running again, restored.",
+            change.name
+        );
     }
-    if report.agents_stopped > 0 {
+
+    let agents_stopped = report
+        .agent_changes
+        .iter()
+        .filter(|c| c.new_status == AgentStatus::Stopped)
+        .count();
+    let agents_recovered = report
+        .agent_changes
+        .iter()
+        .filter(|c| c.old_status == AgentStatus::Stopped && c.new_status == AgentStatus::Idle)
+        .count();
+    let panes_rebound = report
+        .agent_changes
+        .iter()
+        .filter(|c| c.new_status != AgentStatus::Stopped && c.old_pane_id != c.new_pane_id)
+        .count();
+
+    if agents_stopped > 0 {
         println!(
             "Marked {} agent(s) stopped (pane no longer present).",
-            report.agents_stopped
+            agents_stopped
         );
     }
-    if report.agents_recovered > 0 {
+    if agents_recovered > 0 {
         println!(
             "Restored {} agent(s) to idle (pane present again).",
-            report.agents_recovered
+            agents_recovered
         );
     }
-    if report.panes_rebound > 0 {
+    if panes_rebound > 0 {
         println!(
             "Rebound {} pane binding(s) from live pane titles.",
-            report.panes_rebound
+            panes_rebound
         );
     }
-    if report.sessions_stopped.is_empty()
-        && report.sessions_recovered.is_empty()
-        && report.agents_stopped == 0
-        && report.agents_recovered == 0
-        && report.panes_rebound == 0
-    {
+    if report.session_changes.is_empty() && report.agent_changes.is_empty() {
         println!(
             "Registry is consistent with zellij ({} session(s) checked).",
             report.sessions_checked

@@ -5,6 +5,10 @@
 //! - SSE at `/events` — real-time session/agent state changes
 //! - Health check at `/health`
 //!
+//! While it serves, `nzm serve` also runs a native reconciliation loop
+//! (`tracking_loop`) that keeps persisted session/agent state truthful
+//! against live zellij and publishes only committed status transitions.
+//!
 //! Uses `axum` with `tokio` for async runtime.
 
 use axum::extract::{Path, Query, State};
@@ -20,10 +24,11 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::{Config, spawn_session};
 use crate::registry::Registry;
+use crate::sync::{SyncReport, sync_registry};
 use crate::zellij::ZellijClient;
 
 // ---------------------------------------------------------------------------
@@ -60,12 +65,6 @@ pub enum ApiEvent {
     },
     Heartbeat {
         ts: String,
-    },
-    PluginPaneEvent {
-        event: String,
-        pane_id: u32,
-        exit_code: Option<i32>,
-        timestamp: String,
     },
 }
 
@@ -443,33 +442,158 @@ async fn sse_events(
 }
 
 // ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// WASM plugin event ingest
+// Native tracking loop
 // ---------------------------------------------------------------------------
 
-/// `POST /api/v1/events/plugin` — receive events from the NZM WASM plugin.
+/// Fixed interval between reconciliation passes. Deliberately not
+/// configurable until measured need exists.
+const TRACKING_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Failure-streak action the tracking loop takes for a completed tick.
 ///
-/// The plugin posts pane lifecycle events here. We broadcast them on the SSE
-/// channel so external consumers get real-time notifications.
-#[derive(serde::Deserialize)]
-struct PluginEvent {
-    event: String,
-    pane_id: u32,
-    exit_code: Option<i32>,
+/// `Warn` is emitted exactly once when a failure streak starts, `None` for
+/// every later failed tick while the streak is active, and `Recover` exactly
+/// once when a committed pass ends the streak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreakAction {
+    None,
+    Warn,
+    Recover,
 }
 
-async fn plugin_event(
-    State(state): State<AppState>,
-    Json(payload): Json<PluginEvent>,
-) -> StatusCode {
-    let event = ApiEvent::PluginPaneEvent {
-        event: payload.event,
-        pane_id: payload.pane_id,
-        exit_code: payload.exit_code,
-        timestamp: chrono::Utc::now().to_rfc3339(),
-    };
-    let _ = state.event_tx.send(event);
-    StatusCode::NO_CONTENT
+/// Tracking-loop failure-streak state. The complete transition set is
+/// `Healthy` → `Warned` on a failed tick and `Warned` → `Healthy` on a
+/// committed pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureStreak {
+    Healthy,
+    Warned,
+}
+
+/// State transition for a failed tick (pass `Err` or blocked-task
+/// `JoinError`): the first failure of a streak yields exactly one `Warn`, all
+/// later failures in the same streak yield `None`. A failed tick never exits
+/// the loop; the next tick recomputes from fresh evidence.
+fn note_failed_tick(state: FailureStreak) -> (FailureStreak, StreakAction) {
+    match state {
+        FailureStreak::Healthy => (FailureStreak::Warned, StreakAction::Warn),
+        FailureStreak::Warned => (FailureStreak::Warned, StreakAction::None),
+    }
+}
+
+/// State transition for a committed pass: a healthy pass changes nothing, and
+/// the first successful pass after a streak yields exactly one `Recover`
+/// before returning to `Healthy`.
+fn note_succeeded_tick(state: FailureStreak) -> (FailureStreak, StreakAction) {
+    match state {
+        FailureStreak::Healthy => (FailureStreak::Healthy, StreakAction::None),
+        FailureStreak::Warned => (FailureStreak::Healthy, StreakAction::Recover),
+    }
+}
+
+/// Publish the immutable, already-committed outcome of one reconciliation
+/// pass.
+///
+/// Emits one `SessionStatusChanged` per session change and one
+/// `AgentStatusChanged` per agent whose status changed; pane-only rebinds
+/// (unchanged status) and empty reports emit nothing. Status strings are the
+/// enums' `Display` forms (PascalCase). Events describe a fully committed
+/// pass only: this is called solely after `sync_registry` returned.
+fn publish_sync_report(tx: &broadcast::Sender<ApiEvent>, report: &SyncReport) {
+    for change in &report.session_changes {
+        let _ = tx.send(ApiEvent::SessionStatusChanged {
+            name: change.name.clone(),
+            old: change.old.to_string(),
+            new: change.new.to_string(),
+        });
+    }
+    for change in &report.agent_changes {
+        if change.old_status != change.new_status {
+            let _ = tx.send(ApiEvent::AgentStatusChanged {
+                session: change.session.clone(),
+                agent_label: change.agent_label.clone(),
+                old: change.old_status.to_string(),
+                new: change.new_status.to_string(),
+            });
+        }
+    }
+}
+
+/// One blocking reconciliation pass: a fresh `Registry` connection and a
+/// fresh `ZellijClient`, fully off the async workers.
+fn run_tracking_pass(config: &Config) -> color_eyre::Result<SyncReport> {
+    let db = Registry::open(&config.database_path)?;
+    let client = ZellijClient::new();
+    sync_registry(&db, &client)
+}
+
+/// Drive the tracking loop against an injectable pass and action observer
+/// (internal test seam; no public API or runtime dependency).
+///
+/// Each tick is exactly one `spawn_blocking` pass awaited to completion before
+/// the next tick starts, so passes never overlap and blocking Zellij/SQLite
+/// work never stalls the async runtime. Missed ticks are skipped rather than
+/// caught up. A panicked blocking task surfaces as a `JoinError` and is a
+/// failed tick like any pass error: neither exits the loop. `on_action`
+/// observes every failure-streak action and is used by tests to assert exact
+/// `Warn`/`None`/`Recover` sequences.
+async fn tracking_loop_with<F, A>(
+    tick: Duration,
+    event_tx: broadcast::Sender<ApiEvent>,
+    pass: F,
+    mut on_action: A,
+) where
+    F: Fn() -> color_eyre::Result<SyncReport> + Clone + Send + 'static,
+    A: FnMut(StreakAction) + Send + 'static,
+{
+    let mut interval = tokio::time::interval(tick);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut streak = FailureStreak::Healthy;
+    loop {
+        interval.tick().await;
+        match tokio::task::spawn_blocking(pass.clone()).await {
+            Ok(Ok(report)) => {
+                let (new_streak, action) = note_succeeded_tick(streak);
+                streak = new_streak;
+                if action == StreakAction::Recover {
+                    on_action(action);
+                    info!("tracking loop: reconciliation recovered after a failed pass");
+                }
+                publish_sync_report(&event_tx, &report);
+            }
+            Ok(Err(error)) => {
+                let (new_streak, action) = note_failed_tick(streak);
+                streak = new_streak;
+                on_action(action);
+                if action == StreakAction::Warn {
+                    warn!(error = %error, "tracking loop: reconciliation pass failed; the next tick will retry");
+                }
+            }
+            Err(join) => {
+                let (new_streak, action) = note_failed_tick(streak);
+                streak = new_streak;
+                on_action(action);
+                if action == StreakAction::Warn {
+                    warn!(error = %join, "tracking loop: reconciliation pass panicked; the next tick will retry");
+                }
+            }
+        }
+    }
+}
+
+/// Fixed-interval native reconciliation loop owned by `nzm serve`.
+///
+/// Runs on the server runtime for its entire lifetime. Each tick opens a
+/// fresh `Registry` and `ZellijClient` inside `spawn_blocking`, so a wedged
+/// Zellij child or SQLite hiccup delays reconciliation but never HTTP serving.
+async fn tracking_loop(config: Config, event_tx: broadcast::Sender<ApiEvent>) {
+    tracking_loop_with(
+        TRACKING_INTERVAL,
+        event_tx,
+        move || run_tracking_pass(&config),
+        |_| {},
+    )
+    .await;
 }
 
 // Router construction
@@ -482,8 +606,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{name}", get(get_session).delete(delete_session))
         .route("/sessions/{name}/message", post(send_message))
         .route("/sessions/{name}/checkpoint", post(create_checkpoint))
-        .route("/sessions/{name}/agents", get(list_agents))
-        .route("/events/plugin", post(plugin_event));
+        .route("/sessions/{name}/agents", get(list_agents));
 
     Router::new()
         .route("/health", get(health))
@@ -504,8 +627,13 @@ pub async fn serve(config: &Config, port: u16) -> color_eyre::Result<()> {
 
     let state = AppState {
         config: config.clone(),
-        event_tx,
+        event_tx: event_tx.clone(),
     };
+
+    // Native reconciliation replaces the WASM plugin ingest: the loop must be
+    // running before the router is served so committed transitions are
+    // persisted and published for as long as the server runs.
+    tokio::spawn(tracking_loop(config.clone(), event_tx));
 
     let app = build_router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -524,10 +652,15 @@ pub async fn serve(config: &Config, port: u16) -> color_eyre::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::AgentStatus;
     use crate::session::{Session, SessionStatus};
+    use crate::sync::{AgentChange, SessionChange, SyncReport};
     use axum::body::Body;
     use axum::http::{Method, Request};
     use chrono::Utc;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -747,5 +880,288 @@ mod tests {
         assert_eq!(json["status"], "ok");
         assert_eq!(json["version"], "0.1.0");
         assert_eq!(json["sessions"], 3);
+    }
+    /// Scripted outcomes for the tracking-loop pass seam.
+    enum ScriptedPass {
+        Err(color_eyre::Report),
+        Ok(SyncReport),
+        Panic,
+    }
+
+    fn report_with_one_session_change() -> SyncReport {
+        SyncReport {
+            sessions_checked: 1,
+            session_changes: vec![SessionChange {
+                name: "web".into(),
+                old: SessionStatus::Running,
+                new: SessionStatus::Stopped,
+            }],
+            agent_changes: Vec::new(),
+        }
+    }
+
+    /// Run the tracking-loop seam against a scripted pass sequence and stop
+    /// the loop after `expected_actions` streak actions are observed.
+    ///
+    /// Any extra ticks after the script is exhausted publish nothing and emit
+    /// no action, so they cannot disturb the returned observations.
+    async fn run_scripted_loop(
+        script: Vec<ScriptedPass>,
+        expected_actions: usize,
+    ) -> (Arc<Mutex<Vec<StreakAction>>>, broadcast::Receiver<ApiEvent>) {
+        let script = Arc::new(Mutex::new(VecDeque::from(script)));
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = broadcast::channel(16);
+
+        let script_task = script.clone();
+        let pass = move || -> color_eyre::Result<SyncReport> {
+            match script_task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+            {
+                Some(ScriptedPass::Err(error)) => Err(error),
+                Some(ScriptedPass::Ok(report)) => Ok(report),
+                Some(ScriptedPass::Panic) => panic!("scripted pass panic"),
+                None => Ok(SyncReport::default()),
+            }
+        };
+        let actions_task = actions.clone();
+        let on_action = move |action: StreakAction| actions_task.lock().unwrap().push(action);
+
+        let task = tokio::spawn(tracking_loop_with(
+            Duration::from_millis(10),
+            tx,
+            pass,
+            on_action,
+        ));
+
+        // Wait for the scripted ticks to be consumed, then stop the loop.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if actions.lock().unwrap().len() >= expected_actions {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("tracking loop did not consume the scripted passes");
+
+        task.abort();
+        let _ = task.await;
+
+        (actions, rx)
+    }
+
+    #[test]
+    fn publish_sync_report_pascal_case_mapping_and_pane_only_ignore() {
+        let report = SyncReport {
+            sessions_checked: 1,
+            session_changes: vec![SessionChange {
+                name: "web".into(),
+                old: SessionStatus::Running,
+                new: SessionStatus::Stopped,
+            }],
+            agent_changes: vec![
+                AgentChange {
+                    session: "web".into(),
+                    agent_label: "cc_1".into(),
+                    old_status: AgentStatus::Idle,
+                    new_status: AgentStatus::Stopped,
+                    old_pane_id: Some(11),
+                    new_pane_id: None,
+                },
+                // Pane-only rebind: status unchanged, pane id changed — no event.
+                AgentChange {
+                    session: "web".into(),
+                    agent_label: "sh_0".into(),
+                    old_status: AgentStatus::Idle,
+                    new_status: AgentStatus::Idle,
+                    old_pane_id: Some(12),
+                    new_pane_id: Some(99),
+                },
+            ],
+        };
+
+        let (tx, mut rx) = broadcast::channel(16);
+        publish_sync_report(&tx, &report);
+
+        let session_event = rx.try_recv().unwrap();
+        assert_eq!(
+            serde_json::to_string(&session_event).unwrap(),
+            r#"{"type":"session_status_changed","name":"web","old":"Running","new":"Stopped"}"#
+        );
+
+        let agent_event = rx.try_recv().unwrap();
+        assert_eq!(
+            serde_json::to_string(&agent_event).unwrap(),
+            r#"{"type":"agent_status_changed","session":"web","agent_label":"cc_1","old":"Idle","new":"Stopped"}"#
+        );
+
+        // The pane-only rebind emitted nothing after the two transitions.
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn publish_sync_report_empty_report_emits_nothing() {
+        let (tx, mut rx) = broadcast::channel(16);
+        publish_sync_report(&tx, &SyncReport::default());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn tracking_loop_err_err_ok_warns_none_recovers() {
+        let (actions, mut rx) = run_scripted_loop(
+            vec![
+                ScriptedPass::Err(color_eyre::Report::msg("scripted failure 1")),
+                ScriptedPass::Err(color_eyre::Report::msg("scripted failure 2")),
+                ScriptedPass::Ok(report_with_one_session_change()),
+            ],
+            3,
+        )
+        .await;
+
+        // One warning per failure streak, none for the second failure, and
+        // exactly one recovery when the committed pass ends the streak.
+        assert_eq!(
+            *actions.lock().unwrap(),
+            vec![
+                StreakAction::Warn,
+                StreakAction::None,
+                StreakAction::Recover
+            ]
+        );
+
+        // Failed ticks published nothing; the committed report published
+        // exactly once, with PascalCase status strings.
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the committed report must publish exactly one event")
+            .expect("event channel closed");
+        assert!(
+            matches!(
+                &event,
+                ApiEvent::SessionStatusChanged { name, old, new }
+                    if name.as_str() == "web" && old.as_str() == "Running" && new.as_str() == "Stopped"
+            ),
+            "unexpected event: {event:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "expected no further events after the committed report"
+        );
+    }
+
+    #[tokio::test]
+    async fn tracking_loop_panicking_pass_is_a_failed_tick() {
+        let (actions, mut rx) = run_scripted_loop(
+            vec![
+                ScriptedPass::Panic,
+                ScriptedPass::Ok(report_with_one_session_change()),
+            ],
+            2,
+        )
+        .await;
+
+        // The panicked blocking task surfaced as a JoinError, which is a
+        // failed tick: one Warn, then one Recover on the next committed pass.
+        assert_eq!(
+            *actions.lock().unwrap(),
+            vec![StreakAction::Warn, StreakAction::Recover]
+        );
+
+        // Nothing was published from the panicked tick; the next successful
+        // tick published its committed report exactly once.
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the committed report must publish exactly one event")
+            .expect("event channel closed");
+        assert!(
+            matches!(&event, ApiEvent::SessionStatusChanged { name, .. } if name.as_str() == "web"),
+            "unexpected event: {event:?}"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn http_serves_while_tracking_pass_blocks_in_spawn_blocking() {
+        let state = test_state();
+        // Test-only wedge gate for the pass. std::sync is deliberate here:
+        // parking_lot is only a transitive dependency and the manifest is
+        // owned by the WASM cutover lane, which forbids new declared deps.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let blocked = Arc::new(AtomicBool::new(false));
+
+        let pass_flag = blocked.clone();
+        let pass_db = state.config.database_path.clone();
+        let pass_gate = gate.clone();
+        let pass = move || -> color_eyre::Result<SyncReport> {
+            // Open a fresh registry like the real pass, then wedge the
+            // blocking thread until the test releases the gate.
+            let _db = Registry::open(&pass_db).unwrap();
+            pass_flag.store(true, Ordering::SeqCst);
+            let (lock, cvar) = &*pass_gate;
+            let mut release = lock.lock().unwrap();
+            while !*release {
+                release = cvar.wait(release).unwrap();
+            }
+            Ok(SyncReport::default())
+        };
+
+        let (tx, _rx) = broadcast::channel(16);
+        let task = tokio::spawn(tracking_loop_with(
+            Duration::from_millis(10),
+            tx,
+            pass,
+            |_| {},
+        ));
+
+        // Wait until the pass is genuinely wedged inside spawn_blocking.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !blocked.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("tracking pass never entered spawn_blocking");
+
+        // HTTP serving stays responsive while reconciliation is blocked.
+        let app = build_router(state);
+        let req = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(2), app.oneshot(req))
+            .await
+            .expect("health request must complete while a tracking pass is blocked")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Release the wedged pass; any later clones see the flag and pass too.
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn plugin_event_route_is_removed() {
+        let state = test_state();
+        let app = build_router(state);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/events/plugin")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

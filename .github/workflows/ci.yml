@@ -28,14 +28,3 @@ jobs:
           sudo mv /tmp/zellij /usr/local/bin/
       - name: Test
         run: cargo +1.88.0 test --workspace
-
-  wasm-plugin:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88.0
-        with:
-          targets: wasm32-wasip1
-      - uses: Swatinem/rust-cache@v2
-      - name: Build plugin
-        run: cargo build -p nzm-plugin --target wasm32-wasip1 --release

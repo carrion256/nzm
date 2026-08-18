@@ -1,6 +1,6 @@
 # NZM — Named Zellij Manager
 
-NZM is a local Rust control plane for running coding agents in named Zellij sessions. It generates KDL layouts, tracks sessions and panes in SQLite, exposes machine-readable JSON, serves a REST/SSE API, and includes a Ratatui dashboard plus an optional Zellij WASM plugin.
+NZM is a local Rust control plane for running coding agents in named Zellij sessions. It generates KDL layouts, tracks sessions and panes in SQLite, exposes machine-readable JSON, serves a REST/SSE API, and includes a Ratatui dashboard.
 
 ## Requirements
 
@@ -64,22 +64,17 @@ gmi = 0
 
 ## HTTP API
 
-Start the server with `nzm serve --port 7337`. The current API provides health, session, agent, checkpoint, plugin-event, and SSE endpoints under `/health`, `/api/v1`, and `/events`.
+Start the server with `nzm serve --port 7337`. The current API provides health, session, agent, checkpoint, and SSE endpoints under `/health`, `/api/v1`, and `/events`.
 
-## Zellij plugin
+## Session and agent tracking
 
-The optional plugin forwards pane lifecycle events to NZM's HTTP API.
+While `nzm serve` is running, NZM reconciles SQLite state against live Zellij sessions once per second and broadcasts committed session and agent status transitions over SSE. Pane identity remains available through the session and agent REST responses; there is no pane-level or exit-code event stream. The registry, not the event feed, is the authoritative snapshot.
 
-```bash
-rustup target add wasm32-wasip1
-cargo build -p nzm-plugin --target wasm32-wasip1 --release
-```
-
-See `nzm-plugin/install.sh` for local installation.
+`nzm sync` remains available as a manual repair command when the server is not running (for example, after a Zellij session is killed directly).
 
 ## Development
 
-The public CI runs formatting, Clippy with warnings denied, workspace tests, and a WASM plugin build on GitHub-hosted `ubuntu-latest` runners. See `CONTRIBUTING.md` and `SECURITY.md`.
+The public CI runs formatting, Clippy with warnings denied, and workspace tests on GitHub-hosted `ubuntu-latest` runners. See `CONTRIBUTING.md` and `SECURITY.md`.
 
 ## License
 

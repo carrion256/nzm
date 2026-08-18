@@ -5,7 +5,7 @@
 //! `rusqlite_migration`.
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rusqlite_migration::{M, Migrations};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -32,6 +32,15 @@ pub enum RegistryError {
     /// A requested session was not found.
     #[error("session not found: {0}")]
     SessionNotFound(String),
+
+    /// The registry changed after a reconciliation plan was computed; the
+    /// plan is stale and must be recomputed before applying.
+    #[error("registry changed concurrently; reconciliation plan is stale")]
+    ConcurrentModification,
+
+    /// An internal invariant violation while applying a reconciliation diff.
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 /// Convenience alias used throughout the crate.
@@ -95,24 +104,7 @@ impl Registry {
     /// `INSERT OR REPLACE` would delete the row and cascade-wipe existing
     /// agents, so this upserts instead.
     pub fn save_session(&self, session: &Session) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO sessions (name, layout_path, status, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(name) DO UPDATE SET
-                 layout_path = excluded.layout_path,
-                 status = excluded.status,
-                 created_at = excluded.created_at",
-            params![
-                session.name,
-                session
-                    .layout_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned()),
-                session.status.to_string(),
-                session.created_at.to_rfc3339(),
-            ],
-        )?;
-        Ok(())
+        save_session_on(&self.conn, session)
     }
 
     /// Load a single session by name, including its agents.
@@ -141,25 +133,11 @@ impl Registry {
     }
 
     /// List all sessions, each populated with its agents.
+    ///
+    /// Agent loading is strict: a failure to read any session's agents
+    /// propagates as an error instead of being masked as an agentless list.
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name, layout_path, status, created_at FROM sessions ORDER BY name")?;
-
-        let sessions = stmt
-            .query_map([], row_to_session)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        // Attach agents to each session.
-        let sessions = sessions
-            .into_iter()
-            .map(|mut s| {
-                s.agents = self.load_agents(&s.name).unwrap_or_default();
-                s
-            })
-            .collect();
-
-        Ok(sessions)
+        list_sessions_on(&self.conn)
     }
 
     /// Delete a session and (via `ON DELETE CASCADE`) all of its agents.
@@ -179,35 +157,71 @@ impl Registry {
 
     /// Insert or replace a single agent record.
     pub fn save_agent(&self, agent: &Agent) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO agents
-             (id, agent_type, label, zellij_pane_id, session_name, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                agent.id.to_string(),
-                agent.agent_type.to_string(),
-                agent.label,
-                agent.zellij_pane_id,
-                agent.session_name,
-                agent.status.to_string(),
-                agent.created_at.to_rfc3339(),
-            ],
-        )?;
-        Ok(())
+        save_agent_on(&self.conn, agent)
     }
 
     /// Load all agents belonging to the given session.
     pub fn load_agents(&self, session_name: &str) -> Result<Vec<Agent>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, agent_type, label, zellij_pane_id, session_name, status, created_at
-             FROM agents WHERE session_name = ?1 ORDER BY created_at",
-        )?;
+        load_agents_on(&self.conn, session_name)
+    }
 
-        let agents = stmt
-            .query_map(params![session_name], row_to_agent)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+    // -----------------------------------------------------------------------
+    // Reconciliation
+    // -----------------------------------------------------------------------
 
-        Ok(agents)
+    /// Atomically apply a precomputed reconciliation diff.
+    ///
+    /// `snapshot` must be the registry state the diff was computed from;
+    /// `session_replacements` and `agent_replacements` must be complete rows
+    /// (one per changed record) derived from that snapshot, keyed by the
+    /// unique session name / agent id — never inferred from non-unique
+    /// labels. Inside a single immediate write transaction the complete
+    /// normalized snapshot is reloaded and compared; on any difference the
+    /// transaction is rolled back with
+    /// [`RegistryError::ConcurrentModification`] and nothing is written.
+    /// When the snapshot still matches, all replacements are applied and
+    /// the transaction commits.
+    ///
+    /// The transaction performs no Zellij CLI calls; the caller returns its
+    /// report only after this method commits.
+    pub(crate) fn apply_reconciliation(
+        &self,
+        snapshot: &[Session],
+        session_replacements: &[Session],
+        agent_replacements: &[Agent],
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let current = list_sessions_on(&tx)?;
+            if normalized_snapshot(&current) != normalized_snapshot(snapshot) {
+                // Dropping the transaction rolls back; nothing is written and
+                // the concurrent write is preserved.
+                return Err(RegistryError::ConcurrentModification);
+            }
+            for session in session_replacements {
+                if !snapshot.iter().any(|s| s.name == session.name) {
+                    return Err(RegistryError::Internal(format!(
+                        "replacement for unknown session '{}'",
+                        session.name
+                    )));
+                }
+                save_session_on(&tx, session)?;
+            }
+            for agent in agent_replacements {
+                if !snapshot
+                    .iter()
+                    .any(|s| s.agents.iter().any(|a| a.id == agent.id))
+                {
+                    return Err(RegistryError::Internal(format!(
+                        "replacement for unknown agent '{}'",
+                        agent.id
+                    )));
+                }
+                save_agent_on(&tx, agent)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -298,6 +312,143 @@ fn parse_agent_status(s: &str) -> AgentStatus {
 fn parse_agent_type(s: &str) -> AgentType {
     use std::str::FromStr;
     AgentType::from_str(s).unwrap_or(AgentType::Shell)
+}
+
+// ---------------------------------------------------------------------------
+// Connection-scoped helpers
+// ---------------------------------------------------------------------------
+//
+// These operate on an arbitrary `&Connection` so the same SQL lives in one
+// place for both the public CRUD methods and the reconciliation transaction.
+
+fn save_session_on(conn: &Connection, session: &Session) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sessions (name, layout_path, status, created_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(name) DO UPDATE SET
+             layout_path = excluded.layout_path,
+             status = excluded.status,
+             created_at = excluded.created_at",
+        params![
+            session.name,
+            session
+                .layout_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            session.status.to_string(),
+            session.created_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_agent_on(conn: &Connection, agent: &Agent) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO agents
+         (id, agent_type, label, zellij_pane_id, session_name, status, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            agent.id.to_string(),
+            agent.agent_type.to_string(),
+            agent.label,
+            agent.zellij_pane_id,
+            agent.session_name,
+            agent.status.to_string(),
+            agent.created_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn list_sessions_on(conn: &Connection) -> Result<Vec<Session>> {
+    let mut stmt =
+        conn.prepare("SELECT name, layout_path, status, created_at FROM sessions ORDER BY name")?;
+
+    let sessions = stmt
+        .query_map([], row_to_session)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    // Attach agents to each session. A failed agent read aborts the whole
+    // listing instead of masquerading as an agentless session.
+    let mut populated = Vec::with_capacity(sessions.len());
+    for mut session in sessions {
+        session.agents = load_agents_on(conn, &session.name)?;
+        populated.push(session);
+    }
+    Ok(populated)
+}
+
+fn load_agents_on(conn: &Connection, session_name: &str) -> Result<Vec<Agent>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, agent_type, label, zellij_pane_id, session_name, status, created_at
+         FROM agents WHERE session_name = ?1 ORDER BY created_at",
+    )?;
+
+    let agents = stmt
+        .query_map(params![session_name], row_to_agent)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    Ok(agents)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot comparison helpers
+// ---------------------------------------------------------------------------
+
+/// Comparable copy of an agent used for reconciliation snapshot checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentSnapshot {
+    id: Uuid,
+    agent_type: AgentType,
+    label: String,
+    zellij_pane_id: Option<u64>,
+    session_name: String,
+    status: AgentStatus,
+    created_at: DateTime<Utc>,
+}
+
+/// Comparable copy of a session (including its agents) for snapshot checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionSnapshot {
+    name: String,
+    layout_path: Option<PathBuf>,
+    status: SessionStatus,
+    created_at: DateTime<Utc>,
+    agents: Vec<AgentSnapshot>,
+}
+
+/// Deterministic, canonical form of a registry snapshot for equality checks.
+///
+/// Sessions are ordered by name and agents by id, so the comparison is
+/// independent of SQL row ordering.
+fn normalized_snapshot(sessions: &[Session]) -> Vec<SessionSnapshot> {
+    let mut out: Vec<SessionSnapshot> = sessions
+        .iter()
+        .map(|s| SessionSnapshot {
+            name: s.name.clone(),
+            layout_path: s.layout_path.clone(),
+            status: s.status,
+            created_at: s.created_at,
+            agents: s
+                .agents
+                .iter()
+                .map(|a| AgentSnapshot {
+                    id: a.id,
+                    agent_type: a.agent_type,
+                    label: a.label.clone(),
+                    zellij_pane_id: a.zellij_pane_id,
+                    session_name: a.session_name.clone(),
+                    status: a.status,
+                    created_at: a.created_at,
+                })
+                .collect(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    for session in &mut out {
+        session.agents.sort_by_key(|a| a.id);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -447,5 +598,56 @@ mod tests {
         let db = fresh_registry();
         let err = db.delete_session("ghost").unwrap_err();
         assert!(matches!(err, RegistryError::SessionNotFound(_)));
+    }
+
+    #[test]
+    fn reconciliation_rolls_back_all_writes_on_apply_failure() {
+        let db = fresh_registry();
+        let now = Utc::now();
+        let session = Session::new("doomed".into(), None, now, SessionStatus::Running);
+        db.save_session(&session).unwrap();
+        let agent = Agent::new(
+            Uuid::new_v4(),
+            AgentType::Shell,
+            "sh".into(),
+            Some(3),
+            "doomed".into(),
+            AgentStatus::Idle,
+            now,
+        );
+        db.save_agent(&agent).unwrap();
+
+        let snapshot = db.list_sessions().unwrap();
+        let session_replacement = Session::new("doomed".into(), None, now, SessionStatus::Stopped);
+        let agent_replacement = Agent::new(
+            agent.id,
+            AgentType::Shell,
+            "sh".into(),
+            None,
+            "doomed".into(),
+            AgentStatus::Stopped,
+            now,
+        );
+
+        // Force every agent write to fail after the session write has already
+        // happened inside the same transaction; both must roll back together.
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_agent_write BEFORE INSERT ON agents
+                 BEGIN
+                     SELECT RAISE(ABORT, 'forced write failure');
+                 END",
+            )
+            .unwrap();
+
+        let err = db
+            .apply_reconciliation(&snapshot, &[session_replacement], &[agent_replacement])
+            .unwrap_err();
+        assert!(matches!(err, RegistryError::Database(_)));
+
+        let loaded = db.load_session("doomed").unwrap().unwrap();
+        assert_eq!(loaded.status, SessionStatus::Running);
+        assert_eq!(loaded.agents[0].status, AgentStatus::Idle);
+        assert_eq!(loaded.agents[0].zellij_pane_id, Some(3));
     }
 }
