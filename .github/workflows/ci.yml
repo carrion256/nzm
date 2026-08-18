@@ -20,7 +20,12 @@ jobs:
       - name: Format
         run: cargo +1.88.0 fmt --all --check
       - name: Clippy
-        run: cargo +1.88.0 clippy -p nzm --all-targets
+        run: cargo +1.88.0 clippy -p nzm --all-targets -- -D warnings
+      - name: Install zellij
+        run: |
+          curl -sSL -o /tmp/zellij.tar.gz https://github.com/zellij-org/zellij/releases/download/v0.44.3/zellij-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/zellij.tar.gz -C /tmp
+          sudo mv /tmp/zellij /usr/local/bin/
       - name: Test
         run: cargo +1.88.0 test --workspace
 

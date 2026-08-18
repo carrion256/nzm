@@ -4,11 +4,10 @@
 //! Keyboard-driven navigation with shortcuts for attach, kill, refresh,
 //! checkpoint, and help.
 
-use chrono::Utc;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
@@ -17,6 +16,7 @@ use crate::checkpoint::CheckpointManager;
 use crate::config::Config;
 use crate::registry::Registry;
 use crate::session::{Session, SessionStatus};
+use crate::zellij::ZellijClient;
 
 // ---------------------------------------------------------------------------
 // App state
@@ -467,8 +467,12 @@ fn handle_normal(app: &mut App, key: KeyCode) -> color_eyre::Result<bool> {
             }
         }
         KeyCode::Enter => {
-            if let Some(session) = app.selected_session() {
-                app.status_msg = format!("Attaching to '{}' (not yet wired)", session.name);
+            if let Some(session) = app.selected_session().cloned() {
+                app.status_msg = format!("Attaching to '{}' — detach with Ctrl-o d", session.name);
+                let client = ZellijClient::new();
+                if let Err(e) = client.attach(&session.name) {
+                    app.status_msg = format!("Attach failed: {e}");
+                }
             }
         }
         _ => {}
@@ -490,6 +494,11 @@ fn handle_confirm(app: &mut App, key: KeyCode) -> color_eyre::Result<bool> {
     match key {
         KeyCode::Char('y') | KeyCode::Char('Y') => {
             if let Some(session) = app.selected_session().cloned() {
+                // Kill the real zellij session (tolerate it already being gone).
+                let client = ZellijClient::new();
+                if let Err(e) = client.kill_session(&session.name) {
+                    tracing::warn!("zellij kill-session for '{}' returned: {e:#}", session.name);
+                }
                 let db = Registry::open(&app.db_path)?;
                 db.delete_session(&session.name)?;
                 app.refresh()?;
@@ -615,7 +624,7 @@ mod tests {
 
     #[test]
     fn selected_session_returns_correct() {
-        let mut app = App {
+        let app = App {
             sessions: vec![
                 Session::new("alpha".into(), None, Utc::now(), SessionStatus::Running),
                 Session::new("beta".into(), None, Utc::now(), SessionStatus::Stopped),

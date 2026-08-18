@@ -18,7 +18,7 @@ path = "src/bin/nzm.rs"
 
 [dependencies]
 # CLI
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -30,7 +30,6 @@ rusqlite_migration = "2"
 
 # Error handling
 thiserror = "2"
-eyre = "0.6"
 color-eyre = "0.6"
 
 # Logging
@@ -42,12 +41,12 @@ uuid = { version = "1", features = ["v4", "serde"] }
 strum = { version = "0.27", features = ["derive"] }
 
 # Boilerplate reduction
-derive_more = { version = "2", features = ["display", "from", "into"] }
+derive_more = { version = "2", features = ["display"] }
 derive-new = "0.7"
 
 # Async
-tokio = { version = "1", features = ["full"] }
-futures = "0.3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }
+futures-core = "0.3"
 
 # TOML config parsing
 toml = "0.8"
@@ -59,16 +58,12 @@ chrono = { version = "0.4", features = ["serde"] }
 ratatui = "0.30"
 crossterm = "0.28"
 
-# HTTP server (Phase 3)
-axum = { version = "0.8", features = ["macros"] }
-tokio-stream = "0.1"
+# HTTP server
+axum = "0.8"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
-tower = "0.5"
 async-stream = "0.3"
 
 [dev-dependencies]
-proptest = "1"
 rstest = "0.25"
 tempfile = "3"
-assert_cmd = "2"
-predicates = "3"
+tower = "0.5"

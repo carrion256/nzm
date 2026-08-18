@@ -1,8 +1,4 @@
-//! Session lifecycle management.
-//!
-//! Defines [`Session`], [`SessionStatus`], and [`SessionManager`] for
-//! creating, destroying, and inspecting named zellij sessions that host
-//! multiple agent panes.
+//! Persisted session domain types.
 
 use chrono::{DateTime, Utc};
 use derive_more::Display;
@@ -11,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::agent::Agent;
-use crate::zellij::{ZellijClient, ZellijError};
 
 // ---------------------------------------------------------------------------
 // SessionStatus
@@ -48,59 +43,6 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
     /// Current lifecycle status.
     pub status: SessionStatus,
-}
-
-// ---------------------------------------------------------------------------
-// SessionManager
-// ---------------------------------------------------------------------------
-
-/// Manages session lifecycle by delegating to a [`ZellijClient`].
-///
-/// `SessionManager` is the high-level interface for creating, destroying, and
-/// listing sessions. It wraps the low-level zellij transport and produces
-/// [`Session`] domain objects.
-pub struct SessionManager {
-    client: ZellijClient,
-}
-
-impl SessionManager {
-    /// Create a new manager backed by the given zellij client.
-    pub fn new(client: ZellijClient) -> Self {
-        Self { client }
-    }
-
-    /// Spawn a new zellij session and return a [`Session`] record.
-    ///
-    /// The session is created in [`SessionStatus::Running`]. Agents must be
-    /// added separately after creation.
-    pub fn create_session(
-        &self,
-        name: &str,
-        layout_path: Option<&std::path::Path>,
-    ) -> Result<Session, ZellijError> {
-        self.client.create_session(name, layout_path)?;
-        Ok(Session::new(
-            name.to_string(),
-            layout_path.map(|p| p.to_path_buf()),
-            Utc::now(),
-            SessionStatus::Running,
-        ))
-    }
-
-    /// Kill a running zellij session by name.
-    pub fn destroy_session(&self, name: &str) -> Result<(), ZellijError> {
-        self.client.kill_session(name)
-    }
-
-    /// List the names of all active zellij sessions.
-    pub fn list_sessions(&self) -> Result<Vec<String>, ZellijError> {
-        self.client.list_sessions()
-    }
-
-    /// Check whether a zellij session with the given name exists.
-    pub fn session_exists(&self, name: &str) -> Result<bool, ZellijError> {
-        self.client.session_exists(name)
-    }
 }
 
 #[cfg(test)]

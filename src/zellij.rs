@@ -1,24 +1,16 @@
-//! Zellij transport layer.
+//! Zellij CLI transport.
 //!
-//! Thin wrapper around the `zellij` CLI for session and pane management.
-//! Phase 1 uses polling via the action API commands.
+//! Drives the local `zellij` binary: session creation, listing, killing,
+//! attaching, and the `action` IPC for delivering keys to a session's panes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
 
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
-
-/// Errors produced by the zellij transport.
 #[derive(Debug, thiserror::Error)]
 pub enum ZellijError {
     /// A zellij CLI invocation returned a non-zero exit code.
-    #[error("zellij command failed: {0}")]
-    CommandFailed(String),
-
-    /// The requested session does not exist.
-    #[error("session not found: {0}")]
-    SessionNotFound(String),
+    #[error("zellij {0} exited with {1}")]
+    CommandFailed(String, String),
 
     /// An I/O error communicating with the zellij binary.
     #[error("io error: {0}")]
@@ -26,59 +18,351 @@ pub enum ZellijError {
 }
 
 /// Convenience alias for transport results.
-pub type Result<T> = std::result::Result<T, ZellijError>;
+pub type Result<T, E = ZellijError> = std::result::Result<T, E>;
 
-// ---------------------------------------------------------------------------
-// ZellijClient
-// ---------------------------------------------------------------------------
-
-/// Client for interacting with a local `zellij` binary.
-///
-/// In Phase 1 every method shells out to the `zellij` CLI.  Phase 4 will
-/// replace the polling loop with a WASM plugin event bus.
+/// Thin wrapper around the local `zellij` CLI.
 pub struct ZellijClient {
-    _private: (),
+    bin: PathBuf,
 }
 
 impl ZellijClient {
-    /// Create a new client.
     pub fn new() -> Self {
-        Self { _private: () }
+        Self::for_bin(PathBuf::from("zellij"))
     }
 
-    /// Start a new zellij session, optionally using the given KDL layout.
+    /// Client for an explicit binary path (tests use a fake).
+    pub fn for_bin(bin: PathBuf) -> Self {
+        Self { bin }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.bin);
+        // NZM is normally invoked from inside another Zellij session; without
+        // clearing these, `attach -b -c` would target the host session
+        // instead of creating a new one.
+        cmd.env_remove("ZELLIJ_SESSION_NAME");
+        cmd.env_remove("ZELLIJ_PANE_ID");
+        cmd
+    }
+
+    fn check(desc: &str, status: ExitStatus) -> Result<()> {
+        if status.success() {
+            Ok(())
+        } else {
+            Err(ZellijError::CommandFailed(
+                desc.to_string(),
+                status.to_string(),
+            ))
+        }
+    }
+
+    /// Run to completion, retrying the transient `ETXTBSY` exec failure.
     ///
-    /// Translates to `zellij --session <name> [--layout <path>]`.
-    pub fn create_session(&self, _name: &str, _layout_path: Option<&Path>) -> Result<()> {
-        // TODO: Phase 1 — shell out to `zellij --session <name>`
-        Ok(())
+    /// observed on NixOS when exec'ing a script that was just written; the
+    /// kernel can still hold the inode open-for-write. Bounded to two
+    /// retries; never masks a real failure.
+    fn run(&self, cmd: &mut Command) -> Result<ExitStatus> {
+        for _ in 0..3 {
+            match cmd.status() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                r => return r.map_err(ZellijError::Io),
+            }
+        }
+        Err(ZellijError::Io(std::io::Error::other("exec failed 3x")))
+    }
+
+    /// Capture output, with the same `ETXTBSY` tolerance as [`Self::run`].
+    fn run_output(&self, cmd: &mut Command) -> Result<std::process::Output> {
+        for _ in 0..3 {
+            match cmd.output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                r => return r.map_err(ZellijError::Io),
+            }
+        }
+        Err(ZellijError::Io(std::io::Error::other("exec failed 3x")))
+    }
+    /// Start a detached background session running the given KDL layout.
+    ///
+    /// Uses `zellij --layout <file> attach -b -c <name>`: the `-b` flag
+    /// spawns the session server in the background and exits without
+    /// attaching a client.
+    pub fn create_session(&self, name: &str, layout: &Path) -> Result<()> {
+        let layout = layout.to_string_lossy().into_owned();
+        let desc = format!("--layout {layout} attach -b -c {name}");
+        let mut cmd = self.command();
+        cmd.arg("--layout")
+            .arg(&layout)
+            .args(["attach", "-b", "-c", name]);
+        let status = self.run(&mut cmd)?;
+        Self::check(&desc, status)
     }
 
     /// Kill a session by name.
-    ///
-    /// Translates to `zellij kill-session <name>`.
-    pub fn kill_session(&self, _name: &str) -> Result<()> {
-        // TODO: Phase 1 — shell out to `zellij kill-session <name>`
-        Ok(())
+    pub fn kill_session(&self, name: &str) -> Result<()> {
+        let mut cmd = self.command();
+        cmd.arg("kill-session").arg(name);
+        let status = self.run(&mut cmd)?;
+        Self::check(&format!("kill-session {name}"), status)
+    }
+
+    /// Attach the current terminal to a session (blocks until detach).
+    pub fn attach(&self, name: &str) -> Result<()> {
+        let mut cmd = self.command();
+        cmd.arg("attach").arg(name);
+        let status = self.run(&mut cmd)?;
+        Self::check(&format!("attach {name}"), status)
     }
 
     /// Return the names of all active zellij sessions.
     ///
-    /// Translates to `zellij list-sessions`.
+    /// Uses `list-sessions --no-formatting --short`, which prints one bare
+    /// session name per line.
     pub fn list_sessions(&self) -> Result<Vec<String>> {
-        // TODO: Phase 1 — parse `zellij list-sessions` output
-        Ok(Vec::new())
+        let mut cmd = self.command();
+        cmd.args(["list-sessions", "--no-formatting", "--short"]);
+        let out = self.run_output(&mut cmd)?;
+        if !out.status.success() {
+            return Err(ZellijError::CommandFailed(
+                "list-sessions --no-formatting --short".to_string(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
     }
 
-    /// Check whether a session with the given name currently exists.
-    pub fn session_exists(&self, name: &str) -> Result<bool> {
-        let sessions = self.list_sessions()?;
-        Ok(sessions.iter().any(|s| s == name))
+    /// Map a session's terminal pane titles to their numeric pane ids.
+    ///
+    /// Parses `action list-panes`, skipping the header and plugin panes.
+    pub fn pane_ids(&self, session: &str) -> Result<Vec<(String, u64)>> {
+        let mut cmd = self.command();
+        cmd.args(["--session", session, "action", "list-panes"]);
+        let out = self.run_output(&mut cmd)?;
+        if !out.status.success() {
+            return Err(ZellijError::CommandFailed(
+                format!("--session {session} action list-panes"),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        let mut panes = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+            let mut parts = line.split_whitespace();
+            let id: Option<u64> = parts
+                .next()
+                .and_then(|raw| raw.strip_prefix("terminal_").or(Some(raw)))
+                .and_then(|n| n.parse().ok());
+            let kind = parts.next();
+            let title: String = parts.collect::<Vec<_>>().join(" ");
+            if let (Some(id), Some("terminal"), true) = (id, kind, !title.is_empty()) {
+                panes.push((title, id));
+            }
+        }
+        Ok(panes)
+    }
+
+    fn action(&self, session: &str, pane: Option<u64>, sub: &str) -> Command {
+        let mut cmd = self.command();
+        cmd.args(["--session", session, "action", sub]);
+        if let Some(pane) = pane {
+            cmd.arg("-p").arg(pane.to_string());
+        }
+        cmd
+    }
+
+    /// Type `text` into a pane, then press Enter.
+    ///
+    /// Pane-targeted `-p <id>` is required: in a detached session there is no
+    /// focused client pane, and session-scoped writes are dropped.
+    pub fn send_text(&self, session: &str, text: &str, pane: Option<u64>) -> Result<()> {
+        let desc = format!(
+            "--session {session} action write-chars{} -- {text:?}",
+            pane.map(|p| format!(" -p {p}")).unwrap_or_default()
+        );
+        let mut cmd = self.action(session, pane, "write-chars");
+        cmd.arg("--").arg(text);
+        let status = self.run(&mut cmd)?;
+        Self::check(&desc, status)?;
+
+        let desc = format!(
+            "--session {session} action send-keys{} Enter",
+            pane.map(|p| format!(" -p {p}")).unwrap_or_default()
+        );
+        let mut cmd = self.action(session, pane, "send-keys");
+        cmd.arg("Enter");
+        let status = self.run(&mut cmd)?;
+        Self::check(&desc, status)
+    }
+
+    /// Send Ctrl-C to a pane.
+    pub fn send_interrupt(&self, session: &str, pane: Option<u64>) -> Result<()> {
+        let desc = format!(
+            "--session {session} action send-keys{} \"Ctrl c\"",
+            pane.map(|p| format!(" -p {p}")).unwrap_or_default()
+        );
+        let mut cmd = self.action(session, pane, "send-keys");
+        cmd.arg("Ctrl c");
+        let status = self.run(&mut cmd)?;
+        Self::check(&desc, status)
     }
 }
 
 impl Default for ZellijClient {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        log: PathBuf,
+    }
+
+    fn fake_bin(extra: &str) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n{extra}\nexit 0\n",
+            log.display()
+        );
+        let bin = dir.path().join("zellij");
+        std::fs::write(&bin, script).unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+        Fixture { _dir: dir, log }
+    }
+
+    fn read_log(fx: &Fixture) -> Vec<String> {
+        std::fs::read_to_string(&fx.log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn client(fx: &Fixture) -> ZellijClient {
+        ZellijClient::for_bin(fx._dir.path().join("zellij"))
+    }
+
+    #[test]
+    fn create_session_uses_detached_create_with_layout() {
+        let fx = fake_bin("");
+        client(&fx)
+            .create_session("sess", Path::new("/tmp/layout.kdl"))
+            .unwrap();
+        assert_eq!(
+            read_log(&fx),
+            ["--layout", "/tmp/layout.kdl", "attach", "-b", "-c", "sess"]
+        );
+    }
+
+    #[test]
+    fn create_session_surfaces_failure() {
+        let fx = fake_bin("case \"$1\" in --layout) exit 1 ;; esac");
+        assert!(
+            client(&fx)
+                .create_session("sess", Path::new("/l.kdl"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn kill_session_passes_name() {
+        let fx = fake_bin("");
+        client(&fx).kill_session("sess").unwrap();
+        assert_eq!(read_log(&fx), ["kill-session", "sess"]);
+    }
+
+    #[test]
+    fn kill_session_surfaces_nonzero_exit() {
+        let fx = fake_bin("case \"$1\" in kill-session) exit 1 ;; esac");
+        assert!(client(&fx).kill_session("sess").is_err());
+    }
+
+    #[test]
+    fn attach_passes_name() {
+        let fx = fake_bin("");
+        client(&fx).attach("sess").unwrap();
+        assert_eq!(read_log(&fx), ["attach", "sess"]);
+    }
+
+    #[test]
+    fn list_sessions_parses_bare_names() {
+        let fx =
+            fake_bin("case \"$@\" in\n  *list-sessions*) printf '%b' 'alpha\\nbeta\\n' ;;\nesac");
+        assert_eq!(client(&fx).list_sessions().unwrap(), ["alpha", "beta"]);
+        assert_eq!(
+            read_log(&fx),
+            ["list-sessions", "--no-formatting", "--short"]
+        );
+    }
+
+    #[test]
+    fn list_sessions_surfaces_failure() {
+        let fx = fake_bin("case \"$1\" in list-sessions) exit 3 ;; esac");
+        assert!(client(&fx).list_sessions().is_err());
+    }
+
+    #[test]
+    fn pane_ids_parses_terminal_panes_only() {
+        let out = "PANE_ID  TYPE  TITLE\nplugin_0  plugin  (.) - zellij:link\nterminal_0  terminal  Pane #1\nterminal_3  terminal  cc_1\n";
+        let fx = fake_bin(&format!(
+            "case \"$@\" in *list-panes*) printf '%s' '{out}' ;; esac"
+        ));
+        assert_eq!(
+            client(&fx).pane_ids("sess").unwrap(),
+            [("Pane #1".to_string(), 0), ("cc_1".to_string(), 3)]
+        );
+    }
+
+    #[test]
+    fn send_text_writes_chars_then_enter() {
+        let fx = fake_bin("");
+        client(&fx)
+            .send_text("sess", "hello world", Some(3))
+            .unwrap();
+        assert_eq!(
+            read_log(&fx),
+            [
+                "--session",
+                "sess",
+                "action",
+                "write-chars",
+                "-p",
+                "3",
+                "--",
+                "hello world",
+                "--session",
+                "sess",
+                "action",
+                "send-keys",
+                "-p",
+                "3",
+                "Enter",
+            ]
+        );
+    }
+
+    #[test]
+    fn send_interrupt_uses_single_key_token() {
+        let fx = fake_bin("");
+        client(&fx).send_interrupt("sess", None).unwrap();
+        assert_eq!(
+            read_log(&fx),
+            ["--session", "sess", "action", "send-keys", "Ctrl c"]
+        );
     }
 }

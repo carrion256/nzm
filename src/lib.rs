@@ -6,11 +6,9 @@
 
 pub mod agent;
 pub mod api;
-pub mod audit;
 pub mod checkpoint;
 pub mod config;
 pub mod layout;
-pub mod policy;
 pub mod registry;
 pub mod session;
 pub mod tui;

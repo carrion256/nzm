@@ -10,25 +10,21 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures::stream::{self, Stream};
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio_stream::StreamExt;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
-use crate::agent::{AgentStatus, AgentType};
-use crate::config::Config;
+use crate::config::{Config, spawn_session};
 use crate::registry::Registry;
-use crate::session::SessionStatus;
+use crate::zellij::ZellijClient;
 
 // ---------------------------------------------------------------------------
 // API types
@@ -191,51 +187,21 @@ async fn create_session(
     Json(body): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ApiError>)> {
     let name = body.name.clone();
-    let cc = body.cc.unwrap_or(0);
-    let cod = body.cod.unwrap_or(0);
-    let gmi = body.gmi.unwrap_or(0);
+    let cc = body.cc.unwrap_or(state.config.defaults.cc);
+    let cod = body.cod.unwrap_or(state.config.defaults.cod);
+    let gmi = body.gmi.unwrap_or(state.config.defaults.gmi);
 
-    // Generate layout
-    let layout_path = crate::layout::generate_kdl(&name, cc, cod, gmi, &state.config.layout_dir)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
-
-    // Register in SQLite
-    std::fs::create_dir_all(
-        state
-            .config
-            .database_path
-            .parent()
-            .unwrap_or(std::path::Path::new(".")),
-    )
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
+    if cc as u32 + cod as u32 + gmi as u32 == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
             Json(ApiError {
-                error: e.to_string(),
+                error: "session requires at least one agent pane (cc, cod, or gmi)".into(),
             }),
-        )
-    })?;
+        ));
+    }
 
-    let db = Registry::open(&state.config.database_path).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError {
-                error: e.to_string(),
-            }),
-        )
-    })?;
-
-    let now = chrono::Utc::now();
-    let session =
-        crate::session::Session::new(name.clone(), Some(layout_path), now, SessionStatus::Running);
-    db.save_session(&session).map_err(|e| {
+    // Generate the layout, start zellij, and register session + agents.
+    let session = spawn_session(&state.config, &name, cc, cod, gmi).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiError {
@@ -260,6 +226,12 @@ async fn delete_session(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    // Kill the zellij session first; tolerate it being already gone.
+    let client = ZellijClient::new();
+    if let Err(e) = client.kill_session(&name) {
+        tracing::warn!("zellij kill-session for '{name}' returned: {e:#}");
+    }
+
     let db = Registry::open(&state.config.database_path).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -306,23 +278,41 @@ async fn send_message(
         )
     })?;
 
-    match session {
-        Some(_s) => {
-            // TODO: wire to zellij action write-chars once transport is implemented
-            Err((
-                StatusCode::NOT_IMPLEMENTED,
-                Json(ApiError {
-                    error: "send_message not yet wired to zellij transport".into(),
-                }),
-            ))
-        }
-        None => Err((
+    let s = session.ok_or_else(|| {
+        (
             StatusCode::NOT_FOUND,
             Json(ApiError {
                 error: format!("session '{name}' not found"),
             }),
-        )),
-    }
+        )
+    })?;
+
+    let pane = s
+        .agents
+        .first()
+        .and_then(|a| a.zellij_pane_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError {
+                    error: format!("no zellij pane recorded for session '{name}'"),
+                }),
+            )
+        })?;
+
+    let client = ZellijClient::new();
+    client
+        .send_text(&name, &body.message, Some(pane))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError {
+                    error: e.to_string(),
+                }),
+            )
+        })?;
+
+    Ok(StatusCode::OK)
 }
 
 /// `POST /api/v1/sessions/:name/checkpoint` — create a checkpoint.
@@ -534,8 +524,7 @@ pub async fn serve(config: &Config, port: u16) -> color_eyre::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::Agent;
-    use crate::session::Session;
+    use crate::session::{Session, SessionStatus};
     use axum::body::Body;
     use axum::http::{Method, Request};
     use chrono::Utc;
@@ -546,9 +535,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nzm_test_api_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let mut config = Config::default();
-        config.database_path = dir.join("test.db");
-        config.layout_dir = dir.join("layouts");
+        let config = Config {
+            database_path: dir.join("test.db"),
+            layout_dir: dir.join("layouts"),
+            ..Config::default()
+        };
 
         let db = Registry::open(&config.database_path).unwrap();
         drop(db);
@@ -590,6 +581,9 @@ mod tests {
         let state = test_state();
         let app = build_router(state.clone());
 
+        // Clean any stale zellij session left by a previous run.
+        let _ = ZellijClient::new().kill_session("test-sess");
+
         // Create
         let body = serde_json::json!({"name": "test-sess", "cc": 1});
         let req = Request::builder()
@@ -603,16 +597,44 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
 
         // Get
-        let app2 = build_router(state);
         let req = Request::builder()
             .uri("/api/v1/sessions/test-sess")
             .body(Body::empty())
             .unwrap();
 
-        let resp = app2.oneshot(req).await.unwrap();
+        let resp = build_router(state.clone()).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-    }
 
+        // Agents are persisted with zellij pane ids bound from list-panes.
+        let req = Request::builder()
+            .uri("/api/v1/sessions/test-sess/agents")
+            .body(Body::empty())
+            .unwrap();
+        let resp = build_router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let agents: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let agents = agents.as_array().expect("agents must be an array");
+        assert!(
+            agents.len() >= 2,
+            "expected at least cc_1 + sh_0 agents, got {agents:?}"
+        );
+        assert!(
+            agents.iter().any(|a| a["zellij_pane_id"].is_number()),
+            "expected at least one agent with a bound zellij pane id, got {agents:?}"
+        );
+
+        // Cleanup: delete kills the zellij session and deregisters.
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/sessions/test-sess")
+            .body(Body::empty())
+            .unwrap();
+        let resp = build_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
     #[tokio::test]
     async fn get_nonexistent_session_404() {
         let state = test_state();

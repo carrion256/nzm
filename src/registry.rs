@@ -140,7 +140,7 @@ impl Registry {
             .prepare("SELECT name, layout_path, status, created_at FROM sessions ORDER BY name")?;
 
         let sessions = stmt
-            .query_map([], |row| row_to_session(row))?
+            .query_map([], row_to_session)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         // Attach agents to each session.
@@ -153,14 +153,6 @@ impl Registry {
             .collect();
 
         Ok(sessions)
-    }
-
-    /// Return a reference to the underlying SQLite connection.
-    ///
-    /// Exposed so that auxiliary modules (e.g. `audit`) can share the
-    /// same connection without owning it.
-    pub fn connection(&self) -> &Connection {
-        &self.conn
     }
 
     /// Delete a session and (via `ON DELETE CASCADE`) all of its agents.
@@ -205,7 +197,7 @@ impl Registry {
         )?;
 
         let agents = stmt
-            .query_map(params![session_name], |row| row_to_agent(row))?
+            .query_map(params![session_name], row_to_agent)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(agents)

@@ -1,18 +1,4 @@
-//! NZM Zellij WASM Plugin — Push-Based Pane Event Streaming
-//!
-//! This plugin runs inside zellij and relays pane lifecycle events to the
-//! NZM REST API in real-time, replacing the polling loop entirely.
-//!
-//! Events captured:
-//! - PaneUpdate — pane list changes (new/removed panes)
-//! - PaneClosed — a pane was closed
-//! - CommandPaneOpened — a command pane opened (agent spawn detected)
-//! - CommandPaneExited — a command pane exited (agent exit detected)
-//!
-//! Communication:
-//! - Uses `web_request()` to POST events to the NZM REST API
-//! - Uses `get_pane_scrollback()` to read pane content on demand
-//! - Uses `cli_pipe_output()` for CLI-based status queries
+//! NZM Zellij WASM plugin for forwarding pane lifecycle events to the API.
 
 use zellij_tile::prelude::*;
 use zellij_tile::shim::{cli_pipe_output, web_request};
@@ -31,8 +17,6 @@ struct NzmCapture {
     api_url: String,
     /// Track known terminal pane IDs to detect new/closed panes.
     known_panes: Vec<u32>,
-    /// Whether we've completed initial pane scan.
-    initialized: bool,
 }
 
 impl Default for NzmCapture {
@@ -40,7 +24,6 @@ impl Default for NzmCapture {
         Self {
             api_url: DEFAULT_API_URL.to_string(),
             known_panes: Vec::new(),
-            initialized: false,
         }
     }
 }
@@ -134,7 +117,6 @@ impl NzmCapture {
         }
 
         self.known_panes = current_panes;
-        self.initialized = true;
     }
 
     fn handle_pane_closed(&mut self, pane_id: PaneId) {
@@ -146,14 +128,13 @@ impl NzmCapture {
         self.post_event("pane_closed", id, None);
     }
 
-    fn handle_web_request_result(&mut self, status: u16, context: &BTreeMap<String, String>) {
+    fn handle_web_request_result(&mut self, status: u16, _context: &BTreeMap<String, String>) {
         if status >= 400 {
             cli_pipe_output(
                 "nzm-capture",
-                &format!("WARN: API request failed with status {}", status),
+                &format!("WARN: API request failed with status {status}"),
             );
         }
-        let _ = context; // context tracking if needed
     }
 
     /// Post a pane event to the NZM REST API.

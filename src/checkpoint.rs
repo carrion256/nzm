@@ -1,7 +1,7 @@
-//! Checkpoint save/restore for session state.
+//! Checkpoint save/load for session state.
 //!
 //! Provides [`CheckpointManager`] for serializing a [`Session`] (including its
-//! agents) to a JSON checkpoint file and restoring it back into a [`Registry`].
+//! agents) to a JSON checkpoint file.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-use crate::registry::Registry;
 use crate::session::Session;
 
 // ---------------------------------------------------------------------------
@@ -55,29 +54,10 @@ pub struct Checkpoint {
     pub label: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
-// CheckpointMeta
-// ---------------------------------------------------------------------------
-
-/// Lightweight metadata about a checkpoint file, without loading the full
-/// serialized state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CheckpointMeta {
-    /// Name of the session this checkpoint captures.
-    pub session_name: String,
-    /// Optional human-readable label.
-    pub label: Option<String>,
-    /// When this checkpoint was created.
-    pub created_at: DateTime<Utc>,
-    /// Path to the checkpoint file on disk.
-    pub path: PathBuf,
-}
-
-// ---------------------------------------------------------------------------
 // CheckpointManager
 // ---------------------------------------------------------------------------
 
-/// Manages saving, loading, listing, and restoring session checkpoints.
+/// Manages saving and loading session checkpoints.
 ///
 /// Checkpoints are stored as JSON files in a configurable directory with the
 /// naming convention `<session_name>-<timestamp>.checkpoint.json`.
@@ -119,62 +99,6 @@ impl CheckpointManager {
         let data = fs::read_to_string(path)?;
         let checkpoint: Checkpoint = serde_json::from_str(&data)?;
         Ok(checkpoint)
-    }
-
-    /// Restore a checkpoint back into a registry.
-    ///
-    /// Deserializes the session (and its agents) from the checkpoint and
-    /// persists them via the registry's `save_session` and `save_agent`
-    /// methods.
-    pub fn restore_into_registry(checkpoint: &Checkpoint, registry: &Registry) -> Result<()> {
-        let session: Session = serde_json::from_str(&checkpoint.serialized_state)?;
-
-        registry.save_session(&session)?;
-        for agent in &session.agents {
-            registry.save_agent(agent)?;
-        }
-
-        Ok(())
-    }
-
-    /// List all checkpoint files in a directory, returning lightweight metadata.
-    ///
-    /// Only files matching the `*.checkpoint.json` pattern are considered.
-    /// The returned list is sorted by creation timestamp (oldest first).
-    pub fn list(dir: &Path) -> Result<Vec<CheckpointMeta>> {
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
-
-        let mut metas: Vec<CheckpointMeta> = Vec::new();
-
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-
-            let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !filename.ends_with(".checkpoint.json") {
-                continue;
-            }
-
-            // Attempt to load the full checkpoint to extract metadata.
-            // Skip files that cannot be parsed.
-            if let Ok(checkpoint) = Self::load(&path) {
-                metas.push(CheckpointMeta {
-                    session_name: checkpoint.session_name,
-                    label: checkpoint.label,
-                    created_at: checkpoint.created_at,
-                    path,
-                });
-            }
-        }
-
-        metas.sort_by_key(|m| m.created_at);
-        Ok(metas)
     }
 }
 
@@ -285,82 +209,6 @@ mod tests {
         assert_eq!(restored.agents.len(), 1);
         assert_eq!(restored.agents[0].agent_type, AgentType::ClaudeCode);
         assert_eq!(restored.agents[0].label, "backend");
-    }
-
-    #[test]
-    fn restore_into_registry_persists_session_and_agents() {
-        let dir = TempDir::new().unwrap();
-        let registry = Registry::open_in_memory().unwrap();
-        let session = sample_session("restore-test");
-        let path = CheckpointManager::save(&session, Some("v1"), dir.path()).unwrap();
-
-        let checkpoint = CheckpointManager::load(&path).unwrap();
-        CheckpointManager::restore_into_registry(&checkpoint, &registry).unwrap();
-
-        let loaded = registry.load_session("restore-test").unwrap().unwrap();
-        assert_eq!(loaded.name, "restore-test");
-        assert_eq!(loaded.agents.len(), 1);
-        assert_eq!(loaded.agents[0].agent_type, AgentType::ClaudeCode);
-        assert_eq!(loaded.agents[0].zellij_pane_id, Some(42));
-    }
-
-    #[test]
-    fn restore_overwrites_existing_session() {
-        let dir = TempDir::new().unwrap();
-        let registry = Registry::open_in_memory().unwrap();
-
-        // Save initial session with one agent.
-        let session = sample_session("overwrite");
-        let path = CheckpointManager::save(&session, None, dir.path()).unwrap();
-
-        // Modify the registry directly to have different data.
-        registry.save_session(&session).unwrap();
-
-        // Restore from checkpoint — should succeed without error.
-        let checkpoint = CheckpointManager::load(&path).unwrap();
-        CheckpointManager::restore_into_registry(&checkpoint, &registry).unwrap();
-
-        let loaded = registry.load_session("overwrite").unwrap().unwrap();
-        assert_eq!(loaded.agents.len(), 1);
-    }
-
-    #[test]
-    fn list_returns_checkpoints_sorted_by_time() {
-        let dir = TempDir::new().unwrap();
-
-        // Save two checkpoints with different labels.
-        let s1 = bare_session("alpha");
-        let s2 = bare_session("beta");
-        CheckpointManager::save(&s1, Some("first"), dir.path()).unwrap();
-        CheckpointManager::save(&s2, Some("second"), dir.path()).unwrap();
-
-        let metas = CheckpointManager::list(dir.path()).unwrap();
-        assert_eq!(metas.len(), 2);
-        // Sorted by creation time, oldest first.
-        assert!(metas[0].created_at <= metas[1].created_at);
-    }
-
-    #[test]
-    fn list_returns_empty_for_nonexistent_directory() {
-        let metas = CheckpointManager::list(Path::new("/tmp/nzm_nonexistent_12345")).unwrap();
-        assert!(metas.is_empty());
-    }
-
-    #[test]
-    fn list_ignores_non_checkpoint_files() {
-        let dir = TempDir::new().unwrap();
-
-        // Write a random non-checkpoint JSON file.
-        let junk_path = dir.path().join("random.json");
-        fs::write(&junk_path, "{\"not\": \"a checkpoint\"}").unwrap();
-
-        // Save a real checkpoint.
-        let session = bare_session("real");
-        CheckpointManager::save(&session, None, dir.path()).unwrap();
-
-        let metas = CheckpointManager::list(dir.path()).unwrap();
-        assert_eq!(metas.len(), 1);
-        assert_eq!(metas[0].session_name, "real");
     }
 
     #[test]

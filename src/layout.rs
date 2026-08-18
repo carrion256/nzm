@@ -5,9 +5,8 @@
 //! generated KDL is valid Zellij layout format that can be loaded with
 //! `zellij --layout-file <path>`.
 
-use std::path::{Path, PathBuf};
-
 use crate::agent::AgentType;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 // ---------------------------------------------------------------------------
@@ -62,15 +61,6 @@ impl AgentSlot {
             command,
         }
     }
-
-    /// Create an agent slot with a fully custom label and command.
-    pub fn with_overrides(agent_type: AgentType, label: String, command: String) -> Self {
-        Self {
-            agent_type,
-            label,
-            command,
-        }
-    }
 }
 
 /// The full layout configuration for a Zellij session.
@@ -80,8 +70,6 @@ pub struct LayoutConfig {
     pub session_name: String,
     /// Ordered list of agent panes to include in the layout.
     pub agents: Vec<AgentSlot>,
-    /// Optional working directory for all panes.
-    pub cwd: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -107,13 +95,7 @@ impl LayoutGenerator {
 
         let mut kdl = String::new();
 
-        // Header comments
-        if let Some(ref cwd) = config.cwd {
-            kdl.push_str(&format!("// NZM session: {}\n", config.session_name));
-            kdl.push_str(&format!("// cwd: {}\n\n", cwd.display()));
-        } else {
-            kdl.push_str(&format!("// NZM session: {}\n\n", config.session_name));
-        }
+        kdl.push_str(&format!("// NZM session: {}\n\n", config.session_name));
 
         kdl.push_str("layout {\n");
         kdl.push_str("    tab {\n");
@@ -195,7 +177,6 @@ pub fn default_layout(
     LayoutConfig {
         session_name: session_name.into(),
         agents,
-        cwd: None,
     }
 }
 
@@ -263,7 +244,6 @@ mod tests {
         let config = LayoutConfig {
             session_name: session_name.to_owned(),
             agents,
-            cwd: None,
         };
         let kdl = LayoutGenerator::generate(&config).unwrap();
 
@@ -291,7 +271,6 @@ mod tests {
                 AgentSlot::new(AgentType::Gemini, 1),
                 AgentSlot::new(AgentType::Shell, 0),
             ],
-            cwd: None,
         };
         let kdl = LayoutGenerator::generate(&config).unwrap();
 
@@ -325,17 +304,6 @@ mod tests {
         );
     }
 
-    #[rstest]
-    fn generate_with_cwd_includes_comment() {
-        let config = LayoutConfig {
-            session_name: "with-cwd".into(),
-            agents: vec![AgentSlot::new(AgentType::Shell, 0)],
-            cwd: Some(PathBuf::from("/home/user/project")),
-        };
-        let kdl = LayoutGenerator::generate(&config).unwrap();
-        assert!(kdl.contains("// cwd: /home/user/project"));
-    }
-
     // -- Error cases -------------------------------------------------------
 
     #[rstest]
@@ -343,7 +311,6 @@ mod tests {
         let config = LayoutConfig {
             session_name: String::new(),
             agents: vec![AgentSlot::new(AgentType::Shell, 0)],
-            cwd: None,
         };
         let err = LayoutGenerator::generate(&config).unwrap_err();
         assert!(
@@ -357,7 +324,6 @@ mod tests {
         let config = LayoutConfig {
             session_name: "empty".into(),
             agents: vec![],
-            cwd: None,
         };
         let err = LayoutGenerator::generate(&config).unwrap_err();
         assert!(
@@ -470,14 +436,6 @@ mod tests {
         let slot = AgentSlot::new(AgentType::ClaudeCode, 3);
         assert_eq!(slot.label, "cc_3");
         assert_eq!(slot.command, "claude --dangerously-skip-permissions");
-    }
-
-    #[rstest]
-    fn agent_slot_with_overrides() {
-        let slot =
-            AgentSlot::with_overrides(AgentType::Shell, "operator".into(), "bash --norc".into());
-        assert_eq!(slot.label, "operator");
-        assert_eq!(slot.command, "bash --norc");
     }
 
     // -- KDL structural validity -------------------------------------------

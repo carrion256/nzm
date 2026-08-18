@@ -2,7 +2,7 @@
 //!
 //! This module defines:
 //! - The top-level [`Cli`] struct parsed via `clap` derive.
-//! - The [`Commands`] enum covering all Phase 1 subcommands.
+//! - The [`Commands`] enum covering all subcommands.
 //! - The [`LayoutCommands`] and [`RobotCommands`] sub-enum types.
 //! - The [`Config`] struct loaded from `~/.config/nzm/config.toml`.
 //! - The [`dispatch`] function that routes each command to its implementation.
@@ -38,11 +38,11 @@ pub struct Cli {
     pub command: Option<Commands>,
 
     /// Shortcut: print machine-readable session status as JSON (same as `robot status`).
-    #[arg(long = "robot-status", conflicts_with = "command")]
+    #[arg(long = "robot-status")]
     pub robot_status: bool,
 
     /// Shortcut: print full state snapshot as JSON (same as `robot snapshot`).
-    #[arg(long = "robot-snapshot", conflicts_with = "command")]
+    #[arg(long = "robot-snapshot")]
     pub robot_snapshot: bool,
 }
 
@@ -312,11 +312,6 @@ impl Config {
     pub fn config_path() -> PathBuf {
         config_dir().join("config.toml")
     }
-
-    /// The canonical config directory: `~/.config/nzm/`.
-    pub fn config_dir_path() -> PathBuf {
-        config_dir()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -324,9 +319,7 @@ impl Config {
 // ---------------------------------------------------------------------------
 
 /// Route a parsed [`Commands`] variant to its implementation.
-///
-/// Phase 1 implemented commands: `spawn`, `list`, `status`, `kill`.
-/// All other commands print a clear "not yet implemented" message.
+/// Route a parsed CLI command to its implementation.
 pub fn dispatch(command: Commands) -> color_eyre::Result<()> {
     match command {
         Commands::Spawn {
@@ -343,18 +336,15 @@ pub fn dispatch(command: Commands) -> color_eyre::Result<()> {
 
         Commands::Kill { name } => dispatch_kill(&name),
 
-        Commands::Attach { name } => stub_command("attach", Some(&name)),
+        Commands::Attach { name } => dispatch_attach(&name),
 
         Commands::Send {
             name,
             agent,
             message,
-        } => {
-            let _ = (name, agent, message);
-            stub_command("send", None)
-        }
+        } => dispatch_send(&name, agent.as_deref(), &message),
 
-        Commands::Interrupt { name } => stub_command("interrupt", Some(&name)),
+        Commands::Interrupt { name } => dispatch_interrupt(&name),
 
         Commands::Layout { command } => dispatch_layout(command),
 
@@ -376,8 +366,101 @@ pub fn dispatch(command: Commands) -> color_eyre::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Implemented commands (Phase 1)
+// Implemented commands
 // ---------------------------------------------------------------------------
+
+/// Shared session creation used by the CLI (`spawn`) and the HTTP API.
+///
+/// Generates the KDL layout, starts the detached zellij session, binds pane
+/// ids from `action list-panes`, and persists the session plus agents.
+pub(crate) fn spawn_session(
+    config: &Config,
+    name: &str,
+    cc: u8,
+    cod: u8,
+    gmi: u8,
+) -> color_eyre::Result<Session> {
+    let total = cc as u32 + cod as u32 + gmi as u32;
+    if total == 0 {
+        bail!(
+            "Cannot spawn session '{name}' with zero agent panes. \
+             Specify at least one of --cc, --cod, or --gmi."
+        );
+    }
+
+    info!("Spawning session '{name}' (cc={cc}, cod={cod}, gmi={gmi})");
+
+    // 1. Generate KDL layout file.
+    let layout_path = layout::generate_kdl(name, cc, cod, gmi, &config.layout_dir)
+        .with_context(|| format!("Failed to generate layout for session '{name}'"))?;
+
+    // 2. Start a detached zellij session with the generated layout.
+    let client = ZellijClient::new();
+    client
+        .create_session(name, &layout_path)
+        .with_context(|| format!("Failed to start zellij session '{name}'"))?;
+
+    // Best-effort pane id binding: a detached session has no focused client
+    // pane, so later send/interrupt need explicit `-p` ids. The session
+    // server and panes take a moment to come up, so poll briefly before
+    // giving up.
+    let mut panes = Vec::new();
+    for _ in 0..20 {
+        match client.pane_ids(name) {
+            Ok(p) if !p.is_empty() => {
+                panes = p;
+                break;
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(150)),
+        }
+    }
+    if panes.is_empty() {
+        tracing::warn!("Failed to bind zellij pane ids for session '{name}'");
+    }
+
+    // 3. Register session + agents in the SQLite registry.
+    std::fs::create_dir_all(config.database_path.parent().unwrap_or(Path::new(".")))?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
+
+    let now = chrono::Utc::now();
+    let session = Session::new(
+        name.to_string(),
+        Some(layout_path),
+        now,
+        SessionStatus::Running,
+    );
+    db.save_session(&session)
+        .with_context(|| format!("Failed to save session '{name}'"))?;
+
+    let layout_config = layout::default_layout(name, cc as usize, cod as usize, gmi as usize);
+    for slot in &layout_config.agents {
+        let pane_id = panes
+            .iter()
+            .find(|(title, _)| title == &slot.label)
+            .map(|(_, id)| *id);
+        if pane_id.is_none() {
+            tracing::warn!(
+                "No zellij pane bound for '{}' in session '{name}'",
+                slot.label
+            );
+        }
+        let agent = Agent::new(
+            uuid::Uuid::new_v4(),
+            slot.agent_type,
+            slot.label.clone(),
+            pane_id,
+            name.to_string(),
+            AgentStatus::Idle,
+            now,
+        );
+        db.save_agent(&agent).with_context(|| {
+            format!("Failed to save agent '{}' for session '{name}'", slot.label)
+        })?;
+    }
+
+    Ok(session)
+}
 
 /// **spawn** — generate a KDL layout, start a zellij session, register it.
 fn dispatch_spawn(
@@ -393,59 +476,7 @@ fn dispatch_spawn(
     let cod = cod.unwrap_or(config.defaults.cod);
     let gmi = gmi.unwrap_or(config.defaults.gmi);
 
-    let total = cc + cod + gmi;
-    if total == 0 {
-        bail!(
-            "Cannot spawn session '{name}' with zero agent panes. \
-             Specify at least one of --cc, --cod, or --gmi."
-        );
-    }
-
-    info!("Spawning session '{name}' (cc={cc}, cod={cod}, gmi={gmi})");
-
-    // 1. Generate KDL layout file.
-    let layout_path = layout::generate_kdl(name, cc, cod, gmi, &config.layout_dir)
-        .with_context(|| format!("Failed to generate layout for session '{name}'"))?;
-
-    info!("Generated layout at {}", layout_path.display());
-
-    // 2. Start zellij with the generated layout.
-    let client = ZellijClient::new();
-    client
-        .create_session(name, Some(&layout_path))
-        .with_context(|| format!("Failed to start zellij session '{name}'"))?;
-
-    // 3. Register session + agents in the SQLite registry.
-    std::fs::create_dir_all(config.database_path.parent().unwrap_or(Path::new(".")))?;
-    let db =
-        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
-
-    let session = Session::new(
-        name.to_string(),
-        Some(layout_path),
-        chrono::Utc::now(),
-        SessionStatus::Running,
-    );
-    db.save_session(&session)
-        .with_context(|| format!("Failed to save session '{name}'"))?;
-
-    // Persist agent records.
-    let now = chrono::Utc::now();
-    let layout_config = layout::default_layout(name, cc as usize, cod as usize, gmi as usize);
-    for slot in &layout_config.agents {
-        let agent = Agent::new(
-            uuid::Uuid::new_v4(),
-            slot.agent_type,
-            slot.label.clone(),
-            None, // pane ID assigned after session creation
-            name.to_string(),
-            AgentStatus::Idle,
-            now,
-        );
-        db.save_agent(&agent).with_context(|| {
-            format!("Failed to save agent '{}' for session '{name}'", slot.label)
-        })?;
-    }
+    spawn_session(&config, name, cc, cod, gmi)?;
 
     if let Some(label) = label {
         println!(
@@ -455,6 +486,71 @@ fn dispatch_spawn(
         println!("Spawned session '{name}' with {cc} cc + {cod} cod + {gmi} gmi pane(s)");
     }
 
+    Ok(())
+}
+
+/// **attach** — attach the current terminal to a session.
+fn dispatch_attach(name: &str) -> color_eyre::Result<()> {
+    let client = ZellijClient::new();
+    client
+        .attach(name)
+        .with_context(|| format!("Failed to attach to session '{name}'"))?;
+    Ok(())
+}
+
+/// **send** — deliver a message to an agent pane in a session.
+fn dispatch_send(name: &str, agent: Option<&str>, message: &str) -> color_eyre::Result<()> {
+    let config = Config::load()?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
+    let s = db
+        .load_session(name)
+        .with_context(|| format!("Failed to query session '{name}'"))?
+        .ok_or_else(|| eyre::eyre!("Session '{name}' not found in registry"))?;
+
+    let pane = match agent {
+        Some(label) => {
+            s.agents
+                .iter()
+                .find(|a| a.label == label)
+                .ok_or_else(|| eyre::eyre!("Agent '{label}' not found in session '{name}'"))?
+                .zellij_pane_id
+        }
+        None => s.agents.first().and_then(|a| a.zellij_pane_id),
+    }
+    .ok_or_else(|| eyre::eyre!("Session '{name}' has no zellij pane id; re-spawn the session"))?;
+
+    let client = ZellijClient::new();
+    client
+        .send_text(name, message, Some(pane))
+        .with_context(|| format!("Failed to send to session '{name}'"))?;
+    println!("Sent message to session '{name}'.");
+    Ok(())
+}
+
+/// **interrupt** — send Ctrl-C to the first agent pane in a session.
+fn dispatch_interrupt(name: &str) -> color_eyre::Result<()> {
+    let config = Config::load()?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
+    let s = db
+        .load_session(name)
+        .with_context(|| format!("Failed to query session '{name}'"))?
+        .ok_or_else(|| eyre::eyre!("Session '{name}' not found in registry"))?;
+
+    let pane = s
+        .agents
+        .first()
+        .and_then(|a| a.zellij_pane_id)
+        .ok_or_else(|| {
+            eyre::eyre!("Session '{name}' has no zellij pane id; re-spawn the session")
+        })?;
+
+    let client = ZellijClient::new();
+    client
+        .send_interrupt(name, Some(pane))
+        .with_context(|| format!("Failed to interrupt session '{name}'"))?;
+    println!("Interrupted session '{name}'.");
     Ok(())
 }
 
@@ -769,15 +865,19 @@ fn robot_capabilities() -> color_eyre::Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Stub helper
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Print a clear "not yet implemented" message for Phase 1 stubs.
-fn stub_command(command: &str, _target: Option<&str>) -> color_eyre::Result<()> {
-    println!(
-        "'{command}' is not yet implemented in this phase. \
-         Check https://github.com/carrion256/nzm for roadmap updates."
-    );
-    Ok(())
+    // The robot shortcut flags previously referenced a nonexistent
+    // `conflicts_with` target, which made clap panic in debug assertions on
+    // EVERY invocation. Lock the parse surface against regressions.
+    #[test]
+    fn cli_parses_robot_shortcuts_and_subcommands() {
+        assert!(Cli::try_parse_from(["nzm", "--robot-status"]).is_ok());
+        assert!(Cli::try_parse_from(["nzm", "--robot-snapshot"]).is_ok());
+        assert!(Cli::try_parse_from(["nzm", "spawn", "s1", "--cc", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["nzm", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["nzm", "send", "s1", "hello"]).is_ok());
+    }
 }
