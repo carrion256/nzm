@@ -105,6 +105,15 @@ pub enum Commands {
         name: String,
     },
 
+    /// Dump an agent pane's scrollback as plain text.
+    Read {
+        /// Session name.
+        name: String,
+        /// Target agent label; defaults to the first agent with a bound pane.
+        #[arg(long)]
+        agent: Option<String>,
+    },
+
     /// Reconcile the registry with live zellij state.
     Sync,
 
@@ -349,6 +358,8 @@ pub fn dispatch(command: Commands) -> color_eyre::Result<()> {
 
         Commands::Interrupt { name } => dispatch_interrupt(&name),
 
+        Commands::Read { name, agent } => dispatch_read(&name, agent.as_deref()),
+
         Commands::Sync => dispatch_sync(),
 
         Commands::Layout { command } => dispatch_layout(command),
@@ -530,6 +541,37 @@ fn dispatch_send(name: &str, agent: Option<&str>, message: &str) -> color_eyre::
         .send_text(name, message, Some(pane))
         .with_context(|| format!("Failed to send to session '{name}'"))?;
     println!("Sent message to session '{name}'.");
+    Ok(())
+}
+
+/// **read** — dump an agent pane's scrollback as plain text.
+fn dispatch_read(name: &str, agent: Option<&str>) -> color_eyre::Result<()> {
+    let config = Config::load()?;
+    let db =
+        Registry::open(&config.database_path).with_context(|| "Failed to open session registry")?;
+    let s = db
+        .load_session(name)
+        .with_context(|| format!("Failed to query session '{name}'"))?
+        .ok_or_else(|| eyre::eyre!("Session '{name}' not found in registry"))?;
+
+    let pane = match agent {
+        Some(label) => {
+            s.agents
+                .iter()
+                .find(|a| a.label == label)
+                .ok_or_else(|| eyre::eyre!("Agent '{label}' not found in session '{name}'"))?
+                .zellij_pane_id
+        }
+        None => s.agents.first().and_then(|a| a.zellij_pane_id),
+    }
+    .ok_or_else(|| {
+        eyre::eyre!("No agent pane binding in session '{name}'; heal bindings with 'nzm sync'")
+    })?;
+
+    let out = ZellijClient::new()
+        .dump_screen(name, pane)
+        .with_context(|| format!("Failed to dump pane {pane} in session '{name}'"))?;
+    print!("{out}");
     Ok(())
 }
 

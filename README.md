@@ -25,6 +25,7 @@ nzm spawn example --cc 2 --cod 1
 nzm list
 nzm status example
 nzm attach example
+nzm read example --agent cc_1
 nzm kill example
 
 # Generate a reusable layout

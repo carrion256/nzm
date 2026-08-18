@@ -212,6 +212,33 @@ impl ZellijClient {
         let status = self.run(&mut cmd)?;
         Self::check(&desc, status)
     }
+
+    /// Dump a pane's viewport and scrollback as plain text.
+    ///
+    /// Uses `action dump-screen --full -p <id>` without `--path`, which
+    /// routes the dump back over the CLI connection to stdout. This is the
+    /// read half of the transport: everything NZM can see of an agent pane.
+    pub fn dump_screen(&self, session: &str, pane: u64) -> Result<String> {
+        let desc = format!("--session {session} action dump-screen --full -p {pane}");
+        let mut cmd = self.command();
+        cmd.args([
+            "--session",
+            session,
+            "action",
+            "dump-screen",
+            "--full",
+            "-p",
+        ])
+        .arg(pane.to_string());
+        let out = self.run_output(&mut cmd)?;
+        if !out.status.success() {
+            return Err(ZellijError::CommandFailed(
+                desc,
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
 }
 
 impl Default for ZellijClient {
@@ -364,5 +391,30 @@ mod tests {
             read_log(&fx),
             ["--session", "sess", "action", "send-keys", "Ctrl c"]
         );
+    }
+
+    #[test]
+    fn dump_screen_targets_pane_with_full_flag() {
+        let fx = fake_bin("printf '%b' 'claude talking\\nmore output\\n'");
+        let out = client(&fx).dump_screen("sess", 2).unwrap();
+        assert_eq!(out, "claude talking\nmore output\n");
+        assert_eq!(
+            read_log(&fx),
+            [
+                "--session",
+                "sess",
+                "action",
+                "dump-screen",
+                "--full",
+                "-p",
+                "2",
+            ]
+        );
+    }
+
+    #[test]
+    fn dump_screen_surfaces_failure() {
+        let fx = fake_bin("case \"$@\" in *dump-screen*) exit 7 ;; esac");
+        assert!(client(&fx).dump_screen("sess", 4).is_err());
     }
 }
