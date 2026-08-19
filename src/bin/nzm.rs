@@ -4,11 +4,15 @@ use tracing::info;
 
 fn main() -> Result<()> {
     color_eyre::install()?;
+    // Machine commands (`robot *`, `activity *`) must keep stdout
+    // protocol-pure: every tracing record, including the startup banner,
+    // goes to stderr. color_eyre already reports errors to stderr.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .with_writer(std::io::stderr)
         .init();
 
     let cli = nzm::config::Cli::parse();

@@ -219,6 +219,22 @@ impl ZellijClient {
     /// routes the dump back over the CLI connection to stdout. This is the
     /// read half of the transport: everything NZM can see of an agent pane.
     pub fn dump_screen(&self, session: &str, pane: u64) -> Result<String> {
+        // Lossy conversion is fine for human-facing text; hashing uses the
+        // raw bytes via [`Self::dump_screen_bytes`].
+        Ok(String::from_utf8_lossy(&self.dump_screen_output(session, pane)?.stdout).into_owned())
+    }
+
+    /// Dump a pane's viewport and scrollback as raw bytes.
+    ///
+    /// Byte-for-byte view used by activity hashing: the frozen FNV-1a hash
+    /// is defined over the exact bytes zellij emitted, before any lossy
+    /// UTF-8 conversion.
+    pub fn dump_screen_bytes(&self, session: &str, pane: u64) -> Result<Vec<u8>> {
+        Ok(self.dump_screen_output(session, pane)?.stdout)
+    }
+
+    /// Shared `dump-screen` transport: nonzero exit surfaces as an error.
+    fn dump_screen_output(&self, session: &str, pane: u64) -> Result<std::process::Output> {
         let desc = format!("--session {session} action dump-screen --full -p {pane}");
         let mut cmd = self.command();
         cmd.args([
@@ -237,7 +253,7 @@ impl ZellijClient {
                 String::from_utf8_lossy(&out.stderr).into_owned(),
             ));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out)
     }
 }
 
@@ -416,5 +432,17 @@ mod tests {
     fn dump_screen_surfaces_failure() {
         let fx = fake_bin("case \"$@\" in *dump-screen*) exit 7 ;; esac");
         assert!(client(&fx).dump_screen("sess", 4).is_err());
+    }
+
+    #[test]
+    fn dump_screen_bytes_preserve_invalid_utf8() {
+        // 0xff is not valid UTF-8: the byte-faithful probe must not run the
+        // dump through a lossy conversion before hashing (frozen contract).
+        let fx = fake_bin("printf 'caf\\377\\n'");
+        assert_eq!(
+            client(&fx).dump_screen_bytes("sess", 2).unwrap(),
+            b"caf\xff\n".to_vec()
+        );
+        assert_eq!(client(&fx).dump_screen("sess", 2).unwrap(), "caf\u{fffd}\n");
     }
 }

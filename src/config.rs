@@ -7,6 +7,7 @@
 //! - The [`Config`] struct loaded from `~/.config/nzm/config.toml`.
 //! - The [`dispatch`] function that routes each command to its implementation.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -127,11 +128,23 @@ pub enum Commands {
     #[command(subcommand)]
     Robot(RobotCommands),
 
+    /// Stateless activity evidence snapshot (machine-readable JSON).
+    #[command(subcommand)]
+    Activity(ActivityCommands),
+
+    /// Manage the loopback systemd user service (`nzm serve`).
+    #[command(subcommand)]
+    Service(ServiceCommands),
+
     /// Launch interactive TUI dashboard.
     Dashboard,
 
     /// Start the REST API and SSE server.
     Serve {
+        /// Host/IP address to bind. Defaults to `0.0.0.0`; the installed
+        /// `nzm.service` unit always pins `127.0.0.1`.
+        #[arg(long, default_value = "0.0.0.0")]
+        host: IpAddr,
         /// Port to listen on.
         #[arg(long, default_value = "7337")]
         port: u16,
@@ -166,6 +179,7 @@ pub enum LayoutCommands {
 
 /// Robot-mode subcommands for machine-readable JSON output.
 #[derive(Debug, Subcommand)]
+#[command(disable_help_subcommand = true)]
 pub enum RobotCommands {
     /// Machine-readable session status (JSON).
     Status,
@@ -178,6 +192,38 @@ pub enum RobotCommands {
 
     /// List available robot capabilities.
     Capabilities,
+}
+
+/// Subcommands for stateless agent activity evidence.
+#[derive(Debug, Subcommand)]
+pub enum ActivityCommands {
+    /// One-shot, stateless activity evidence for registered agents (JSON).
+    Snapshot,
+}
+
+/// Subcommands for the managed systemd user service lifecycle.
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommands {
+    /// Install and enable the loopback-only `nzm.service` user unit.
+    ///
+    /// Resolves the current executable and `zellij` before writing, probes
+    /// `serve --help` for `--host`, refuses to overwrite a divergent existing
+    /// unit (an identical one is a no-op), writes atomically, then runs
+    /// `systemctl --user daemon-reload` and `enable --now`.
+    Install,
+
+    /// Stop, disable, and remove `nzm.service` (unit file only).
+    ///
+    /// Runs `systemctl --user disable --now`, removes only the unit file,
+    /// and reloads user systemd. Sessions, the registry database, and zellij
+    /// state are never touched.
+    Uninstall,
+
+    /// Show `nzm.service` status (delegates to `systemctl --user status`).
+    Status,
+
+    /// Show `nzm.service` logs (delegates to `journalctl --user`).
+    Logs,
 }
 
 // ---------------------------------------------------------------------------
@@ -366,16 +412,53 @@ pub fn dispatch(command: Commands) -> color_eyre::Result<()> {
 
         Commands::Robot(cmd) => dispatch_robot(cmd),
 
+        Commands::Activity(cmd) => dispatch_activity(cmd),
+
+        Commands::Service(command) => dispatch_service(command),
+
         Commands::Dashboard => {
             let config = Config::load()?;
             crate::tui::run_dashboard(&config)?;
             Ok(())
         }
 
-        Commands::Serve { port } => {
+        Commands::Serve { host, port } => {
             let config = Config::load()?;
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(crate::api::serve(&config, port))?;
+            rt.block_on(crate::api::serve(&config, host, port))?;
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service subcommands
+// ---------------------------------------------------------------------------
+
+/// Route a parsed [`ServiceCommands`] variant to its implementation.
+fn dispatch_service(command: ServiceCommands) -> color_eyre::Result<()> {
+    use crate::service::{ServicePaths, SystemRunner};
+    match command {
+        ServiceCommands::Install => {
+            let paths = ServicePaths::from_env()?;
+            crate::service::install(&SystemRunner, &paths)
+        }
+        ServiceCommands::Uninstall => {
+            let unit_dir = crate::service::unit_dir_from_env();
+            crate::service::uninstall(&SystemRunner, &unit_dir)
+        }
+        ServiceCommands::Status => {
+            let code = crate::service::status(&SystemRunner)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        ServiceCommands::Logs => {
+            let code = crate::service::logs(&SystemRunner)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
             Ok(())
         }
     }
@@ -864,6 +947,12 @@ fn dispatch_robot(command: RobotCommands) -> color_eyre::Result<()> {
         RobotCommands::Snapshot => robot_snapshot(),
         RobotCommands::Help => robot_help(),
         RobotCommands::Capabilities => robot_capabilities(),
+    }
+}
+
+fn dispatch_activity(command: ActivityCommands) -> color_eyre::Result<()> {
+    match command {
+        ActivityCommands::Snapshot => crate::activity::snapshot(),
     }
 }
 

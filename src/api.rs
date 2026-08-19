@@ -16,15 +16,16 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use color_eyre::eyre::Context;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
-use std::net::SocketAddr;
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{Config, spawn_session};
 use crate::registry::Registry;
@@ -519,6 +520,85 @@ fn publish_sync_report(tx: &broadcast::Sender<ApiEvent>, report: &SyncReport) {
     }
 }
 
+/// Outcome classification for one completed reconciliation tick.
+///
+/// The string forms are the frozen measurement schema: `ok` for a committed
+/// pass, `error` for a pass error, and `join_error` for a panicked blocking
+/// task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TickResult {
+    Ok,
+    Error,
+    JoinError,
+}
+
+impl TickResult {
+    /// Frozen schema value for the `result` debug-record field.
+    fn as_str(self) -> &'static str {
+        match self {
+            TickResult::Ok => "ok",
+            TickResult::Error => "error",
+            TickResult::JoinError => "join_error",
+        }
+    }
+}
+
+/// Per-tick tracking measurement: elapsed time and committed counts.
+///
+/// Produced exactly once per completed tick regardless of outcome. Failed
+/// ticks carry zero counts because no report was committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TickMeasurement {
+    /// Elapsed wall time of the tick's pass, in milliseconds.
+    duration_ms: u64,
+    /// Committed sessions examined (`0` for failed ticks).
+    sessions_checked: usize,
+    /// Committed session transitions (`0` for failed ticks).
+    session_changes: usize,
+    /// Committed agent transitions and pane rebindings (`0` for failed ticks).
+    agent_changes: usize,
+    /// Frozen outcome classification.
+    result: TickResult,
+}
+
+/// Emit the one per-tick debug measurement and forward it to the observer
+/// seam.
+///
+/// This is the only place a measurement is produced — every completed tick
+/// calls this exactly once, so the debug record and the observer event share
+/// one source and cannot diverge. Typical production levels (`info` and up)
+/// do not print `debug` records, so default output stays quiet. The observer
+/// receives the same typed measurement the record is built from; tests assert
+/// its fields and `result` classification without wall-clock assertions
+/// (`duration_ms` is present, its magnitude is never asserted).
+fn record_tick<M>(
+    started: Instant,
+    sessions_checked: usize,
+    session_changes: usize,
+    agent_changes: usize,
+    result: TickResult,
+    on_measurement: &mut M,
+) where
+    M: FnMut(TickMeasurement),
+{
+    let measurement = TickMeasurement {
+        duration_ms: started.elapsed().as_millis() as u64,
+        sessions_checked,
+        session_changes,
+        agent_changes,
+        result,
+    };
+    debug!(
+        duration_ms = measurement.duration_ms,
+        sessions_checked = measurement.sessions_checked,
+        session_changes = measurement.session_changes,
+        agent_changes = measurement.agent_changes,
+        result = measurement.result.as_str(),
+        "tracking loop: reconciliation tick complete",
+    );
+    on_measurement(measurement);
+}
+
 /// One blocking reconciliation pass: a fresh `Registry` connection and a
 /// fresh `ZellijClient`, fully off the async workers.
 fn run_tracking_pass(config: &Config) -> color_eyre::Result<SyncReport> {
@@ -527,8 +607,8 @@ fn run_tracking_pass(config: &Config) -> color_eyre::Result<SyncReport> {
     sync_registry(&db, &client)
 }
 
-/// Drive the tracking loop against an injectable pass and action observer
-/// (internal test seam; no public API or runtime dependency).
+/// Drive the tracking loop against an injectable pass and observer seams
+/// (internal test seams; no public API or runtime dependency).
 ///
 /// Each tick is exactly one `spawn_blocking` pass awaited to completion before
 /// the next tick starts, so passes never overlap and blocking Zellij/SQLite
@@ -536,21 +616,30 @@ fn run_tracking_pass(config: &Config) -> color_eyre::Result<SyncReport> {
 /// caught up. A panicked blocking task surfaces as a `JoinError` and is a
 /// failed tick like any pass error: neither exits the loop. `on_action`
 /// observes every failure-streak action and is used by tests to assert exact
-/// `Warn`/`None`/`Recover` sequences.
-async fn tracking_loop_with<F, A>(
+/// `Warn`/`None`/`Recover` sequences. `on_measurement` observes the single
+/// per-tick measurement every completed tick produces regardless of outcome;
+/// tests assert its fields and `result` classification without wall-clock
+/// assertions. Each tick times its pass with `Instant` and emits exactly one
+/// `debug` record carrying `duration_ms`, `sessions_checked`,
+/// `session_changes`, `agent_changes` and `result` (`ok` | `error` |
+/// `join_error`).
+async fn tracking_loop_with<F, A, M>(
     tick: Duration,
     event_tx: broadcast::Sender<ApiEvent>,
     pass: F,
     mut on_action: A,
+    mut on_measurement: M,
 ) where
     F: Fn() -> color_eyre::Result<SyncReport> + Clone + Send + 'static,
     A: FnMut(StreakAction) + Send + 'static,
+    M: FnMut(TickMeasurement) + Send + 'static,
 {
     let mut interval = tokio::time::interval(tick);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut streak = FailureStreak::Healthy;
     loop {
         interval.tick().await;
+        let started = Instant::now();
         match tokio::task::spawn_blocking(pass.clone()).await {
             Ok(Ok(report)) => {
                 let (new_streak, action) = note_succeeded_tick(streak);
@@ -560,6 +649,14 @@ async fn tracking_loop_with<F, A>(
                     info!("tracking loop: reconciliation recovered after a failed pass");
                 }
                 publish_sync_report(&event_tx, &report);
+                record_tick(
+                    started,
+                    report.sessions_checked,
+                    report.session_changes.len(),
+                    report.agent_changes.len(),
+                    TickResult::Ok,
+                    &mut on_measurement,
+                );
             }
             Ok(Err(error)) => {
                 let (new_streak, action) = note_failed_tick(streak);
@@ -568,6 +665,7 @@ async fn tracking_loop_with<F, A>(
                 if action == StreakAction::Warn {
                     warn!(error = %error, "tracking loop: reconciliation pass failed; the next tick will retry");
                 }
+                record_tick(started, 0, 0, 0, TickResult::Error, &mut on_measurement);
             }
             Err(join) => {
                 let (new_streak, action) = note_failed_tick(streak);
@@ -576,6 +674,7 @@ async fn tracking_loop_with<F, A>(
                 if action == StreakAction::Warn {
                     warn!(error = %join, "tracking loop: reconciliation pass panicked; the next tick will retry");
                 }
+                record_tick(started, 0, 0, 0, TickResult::JoinError, &mut on_measurement);
             }
         }
     }
@@ -591,6 +690,7 @@ async fn tracking_loop(config: Config, event_tx: broadcast::Sender<ApiEvent>) {
         TRACKING_INTERVAL,
         event_tx,
         move || run_tracking_pass(&config),
+        |_| {},
         |_| {},
     )
     .await;
@@ -622,7 +722,7 @@ pub fn build_router(state: AppState) -> Router {
 // ---------------------------------------------------------------------------
 
 /// Start the NZM HTTP server.
-pub async fn serve(config: &Config, port: u16) -> color_eyre::Result<()> {
+pub async fn serve(config: &Config, host: IpAddr, port: u16) -> color_eyre::Result<()> {
     let (event_tx, _) = broadcast::channel::<ApiEvent>(256);
 
     let state = AppState {
@@ -636,10 +736,19 @@ pub async fn serve(config: &Config, port: u16) -> color_eyre::Result<()> {
     tokio::spawn(tracking_loop(config.clone(), event_tx));
 
     let app = build_router(state);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let addr = SocketAddr::new(host, port);
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "could not bind the NZM API server to {addr}; the address may already be in use \
+                 (for example by an installed `nzm.service`) — check `nzm service status`, stop \
+                 the conflicting listener, or pick another --host/--port"
+            )
+        })?;
 
     info!("NZM API server listening on {addr}");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
 
     Ok(())
@@ -901,16 +1010,26 @@ mod tests {
     }
 
     /// Run the tracking-loop seam against a scripted pass sequence and stop
-    /// the loop after `expected_actions` streak actions are observed.
+    /// once every scripted pass has been consumed.
     ///
-    /// Any extra ticks after the script is exhausted publish nothing and emit
-    /// no action, so they cannot disturb the returned observations.
+    /// Every scripted pass completes exactly one tick and every completed
+    /// tick records exactly one measurement, so the measurement count is the
+    /// deterministic stop signal: when it reaches the script length, every
+    /// scripted outcome has been fully processed (a tick's measurement is
+    /// always recorded after its streak action). Extra ticks beyond the
+    /// scripted ones only append past the scripted prefix, so tests assert
+    /// that prefix rather than an exact total length.
     async fn run_scripted_loop(
         script: Vec<ScriptedPass>,
-        expected_actions: usize,
-    ) -> (Arc<Mutex<Vec<StreakAction>>>, broadcast::Receiver<ApiEvent>) {
+    ) -> (
+        Arc<Mutex<Vec<StreakAction>>>,
+        Arc<Mutex<Vec<TickMeasurement>>>,
+        broadcast::Receiver<ApiEvent>,
+    ) {
+        let total_scripted = script.len();
         let script = Arc::new(Mutex::new(VecDeque::from(script)));
         let actions = Arc::new(Mutex::new(Vec::new()));
+        let measurements = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = broadcast::channel(16);
 
         let script_task = script.clone();
@@ -928,18 +1047,22 @@ mod tests {
         };
         let actions_task = actions.clone();
         let on_action = move |action: StreakAction| actions_task.lock().unwrap().push(action);
+        let measurements_task = measurements.clone();
+        let on_measurement =
+            move |measurement: TickMeasurement| measurements_task.lock().unwrap().push(measurement);
 
         let task = tokio::spawn(tracking_loop_with(
             Duration::from_millis(10),
             tx,
             pass,
             on_action,
+            on_measurement,
         ));
 
         // Wait for the scripted ticks to be consumed, then stop the loop.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if actions.lock().unwrap().len() >= expected_actions {
+                if measurements.lock().unwrap().len() >= total_scripted {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -951,7 +1074,39 @@ mod tests {
         task.abort();
         let _ = task.await;
 
-        (actions, rx)
+        (actions, measurements, rx)
+    }
+
+    /// Assert one scripted tick's measurement: committed counts and frozen
+    /// result classification. `duration_ms` is deliberately not asserted —
+    /// its presence is structural (frozen field of the debug record) and its
+    /// magnitude is wall-clock dependent.
+    fn assert_measurement(
+        measurements: &[TickMeasurement],
+        tick: usize,
+        sessions_checked: usize,
+        session_changes: usize,
+        agent_changes: usize,
+        result: TickResult,
+    ) {
+        let measurement = &measurements[tick];
+        assert_eq!(
+            (
+                measurement.sessions_checked,
+                measurement.session_changes,
+                measurement.agent_changes,
+                measurement.result,
+            ),
+            (sessions_checked, session_changes, agent_changes, result),
+            "unexpected measurement for scripted tick {tick}: {measurement:?}"
+        );
+    }
+
+    #[test]
+    fn tick_result_frozen_string_forms() {
+        assert_eq!(TickResult::Ok.as_str(), "ok");
+        assert_eq!(TickResult::Error.as_str(), "error");
+        assert_eq!(TickResult::JoinError.as_str(), "join_error");
     }
 
     #[test]
@@ -1018,14 +1173,11 @@ mod tests {
 
     #[tokio::test]
     async fn tracking_loop_err_err_ok_warns_none_recovers() {
-        let (actions, mut rx) = run_scripted_loop(
-            vec![
-                ScriptedPass::Err(color_eyre::Report::msg("scripted failure 1")),
-                ScriptedPass::Err(color_eyre::Report::msg("scripted failure 2")),
-                ScriptedPass::Ok(report_with_one_session_change()),
-            ],
-            3,
-        )
+        let (actions, measurements, mut rx) = run_scripted_loop(vec![
+            ScriptedPass::Err(color_eyre::Report::msg("scripted failure 1")),
+            ScriptedPass::Err(color_eyre::Report::msg("scripted failure 2")),
+            ScriptedPass::Ok(report_with_one_session_change()),
+        ])
         .await;
 
         // One warning per failure streak, none for the second failure, and
@@ -1038,6 +1190,20 @@ mod tests {
                 StreakAction::Recover
             ]
         );
+
+        // Exactly one measurement per scripted tick: failed passes carry
+        // `result=error` and zero committed counts, the committed pass
+        // carries its report counts and `result=ok`. No wall-clock
+        // assertions — `duration_ms` magnitude is never checked.
+        let measured = measurements.lock().unwrap().clone();
+        assert!(
+            measured.len() >= 3,
+            "expected one measurement per scripted tick, got {measured:?}"
+        );
+        assert_measurement(measured.as_slice(), 0, 0, 0, 0, TickResult::Error);
+        assert_measurement(measured.as_slice(), 1, 0, 0, 0, TickResult::Error);
+        assert_measurement(measured.as_slice(), 2, 1, 1, 0, TickResult::Ok);
+        drop(measured);
 
         // Failed ticks published nothing; the committed report published
         // exactly once, with PascalCase status strings.
@@ -1061,13 +1227,10 @@ mod tests {
 
     #[tokio::test]
     async fn tracking_loop_panicking_pass_is_a_failed_tick() {
-        let (actions, mut rx) = run_scripted_loop(
-            vec![
-                ScriptedPass::Panic,
-                ScriptedPass::Ok(report_with_one_session_change()),
-            ],
-            2,
-        )
+        let (actions, measurements, mut rx) = run_scripted_loop(vec![
+            ScriptedPass::Panic,
+            ScriptedPass::Ok(report_with_one_session_change()),
+        ])
         .await;
 
         // The panicked blocking task surfaced as a JoinError, which is a
@@ -1076,6 +1239,19 @@ mod tests {
             *actions.lock().unwrap(),
             vec![StreakAction::Warn, StreakAction::Recover]
         );
+
+        // The panicked tick measured `result=join_error` with zero committed
+        // counts; the next committed pass measured its report counts with
+        // `result=ok`. Exactly one measurement per scripted tick, and no
+        // wall-clock assertion.
+        let measured = measurements.lock().unwrap().clone();
+        assert!(
+            measured.len() >= 2,
+            "expected one measurement per scripted tick, got {measured:?}"
+        );
+        assert_measurement(measured.as_slice(), 0, 0, 0, 0, TickResult::JoinError);
+        assert_measurement(measured.as_slice(), 1, 1, 1, 0, TickResult::Ok);
+        drop(measured);
 
         // Nothing was published from the panicked tick; the next successful
         // tick published its committed report exactly once.
@@ -1120,6 +1296,7 @@ mod tests {
             Duration::from_millis(10),
             tx,
             pass,
+            |_| {},
             |_| {},
         ));
 

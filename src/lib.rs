@@ -4,12 +4,14 @@
 //! software development. Provides session orchestration, a robot-first
 //! JSON API, agent coordination, durable state, and a TUI dashboard.
 
+pub mod activity;
 pub mod agent;
 pub mod api;
 pub mod checkpoint;
 pub mod config;
 pub mod layout;
 pub mod registry;
+pub mod service;
 pub mod session;
 mod sync;
 pub mod tui;
