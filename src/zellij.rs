@@ -101,12 +101,21 @@ impl ZellijClient {
         Self::check(&desc, status)
     }
 
-    /// Kill a session by name.
+    /// Kill a session and delete its resurrection metadata.
+    ///
+    /// `delete-session --force` kills a live server if present, then removes
+    /// the session-info folder. `kill-session` alone leaves EXITED leftovers
+    /// that still appear in `list-sessions`.
     pub fn kill_session(&self, name: &str) -> Result<()> {
         let mut cmd = self.command();
-        cmd.arg("kill-session").arg(name);
+        cmd.args(["delete-session", "--force", name]);
         let status = self.run(&mut cmd)?;
-        Self::check(&format!("kill-session {name}"), status)
+        // Zellij exits 2 when the session-info folder is already gone
+        // (including the race where --force's kill removes it first).
+        if status.success() || status.code() == Some(2) {
+            return Ok(());
+        }
+        Self::check(&format!("delete-session --force {name}"), status)
     }
 
     /// Attach the current terminal to a session (blocks until detach).
@@ -323,16 +332,21 @@ mod tests {
     }
 
     #[test]
-    fn kill_session_passes_name() {
+    fn kill_session_force_deletes_resurrection_metadata() {
         let fx = fake_bin("");
         client(&fx).kill_session("sess").unwrap();
-        assert_eq!(read_log(&fx), ["kill-session", "sess"]);
+        assert_eq!(read_log(&fx), ["delete-session", "--force", "sess"]);
     }
 
     #[test]
     fn kill_session_surfaces_nonzero_exit() {
-        let fx = fake_bin("case \"$1\" in kill-session) exit 1 ;; esac");
+        let fx = fake_bin("case \"$1\" in delete-session) exit 1 ;; esac");
         assert!(client(&fx).kill_session("sess").is_err());
+    }
+    #[test]
+    fn kill_session_treats_already_gone_as_success() {
+        let fx = fake_bin("case \"$1\" in delete-session) exit 2 ;; esac");
+        client(&fx).kill_session("sess").unwrap();
     }
 
     #[test]
