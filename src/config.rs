@@ -208,9 +208,15 @@ pub enum ServiceCommands {
     ///
     /// Resolves the current executable and `zellij` before writing, probes
     /// `serve --help` for `--host`, refuses to overwrite a divergent existing
-    /// unit (an identical one is a no-op), writes atomically, then runs
-    /// `systemctl --user daemon-reload` and `enable --now`.
-    Install,
+    /// unit (an identical one is a no-op for the file), writes atomically, then
+    /// runs `systemctl --user daemon-reload` and `enable --now`. Linger is
+    /// queried afterwards; `--linger` opts into `loginctl enable-linger`.
+    Install {
+        /// Run `loginctl enable-linger` for this user after the unit is in place.
+        /// Uninstall never disables linger.
+        #[arg(long)]
+        linger: bool,
+    },
 
     /// Stop, disable, and remove `nzm.service` (unit file only).
     ///
@@ -439,9 +445,9 @@ pub fn dispatch(command: Commands) -> color_eyre::Result<()> {
 fn dispatch_service(command: ServiceCommands) -> color_eyre::Result<()> {
     use crate::service::{ServicePaths, SystemRunner};
     match command {
-        ServiceCommands::Install => {
+        ServiceCommands::Install { linger } => {
             let paths = ServicePaths::from_env()?;
-            crate::service::install(&SystemRunner, &paths)
+            crate::service::install(&SystemRunner, &paths, linger)
         }
         ServiceCommands::Uninstall => {
             let unit_dir = crate::service::unit_dir_from_env();
@@ -1092,5 +1098,15 @@ mod tests {
         assert!(Cli::try_parse_from(["nzm", "spawn", "s1", "--cc", "1"]).is_ok());
         assert!(Cli::try_parse_from(["nzm", "list"]).is_ok());
         assert!(Cli::try_parse_from(["nzm", "send", "s1", "hello"]).is_ok());
+        let install = Cli::try_parse_from(["nzm", "service", "install", "--linger"]).unwrap();
+        match install.command {
+            Some(Commands::Service(ServiceCommands::Install { linger })) => assert!(linger),
+            other => panic!("expected install --linger, got {other:?}"),
+        }
+        let plain = Cli::try_parse_from(["nzm", "service", "install"]).unwrap();
+        match plain.command {
+            Some(Commands::Service(ServiceCommands::Install { linger })) => assert!(!linger),
+            other => panic!("expected install, got {other:?}"),
+        }
     }
 }

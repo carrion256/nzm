@@ -22,6 +22,10 @@ pub const UNIT_NAME: &str = "nzm.service";
 /// Human-readable unit description.
 pub const UNIT_DESCRIPTION: &str = "NZM REST API and SSE server (loopback)";
 
+/// Printed when linger is off or cannot be queried. Operators must opt in;
+/// NZM never runs `loginctl disable-linger`.
+pub const LINGER_OFF_HINT: &str = "User linger is off: nzm.service stops when this login ends. To keep it after logout: loginctl enable-linger";
+
 /// Host the installed unit pins. Loopback-only on purpose: the CLI default
 /// stays `0.0.0.0` for compatibility, but an always-on user service must not
 /// expose the API to the network.
@@ -171,21 +175,29 @@ pub fn unit_content(paths: &ServicePaths) -> eyre::Result<String> {
 // ---------------------------------------------------------------------------
 // Install / uninstall / status / logs
 // ---------------------------------------------------------------------------
-
 /// Install and enable the loopback-only user unit.
 ///
-/// Returns without touching anything when an identical unit is already
-/// installed (repeated install is a no-op) and refuses to overwrite a
+/// Returns without rewriting when an identical unit is already installed
+/// (repeated install is a no-op for the file) and refuses to overwrite a
 /// divergent existing unit. Before writing, the current executable is probed
 /// with `serve --help` and must advertise `--host`; a binary that cannot bind
 /// loopback never installs a unit that demands it.
-pub fn install(runner: &dyn CommandRunner, paths: &ServicePaths) -> eyre::Result<()> {
+///
+/// After the unit is in place (including the identical-file path), linger is
+/// queried. `enable_linger` runs `loginctl enable-linger` (current user) and
+/// treats polkit/loginctl failure as a warning, not an install failure.
+pub fn install(
+    runner: &dyn CommandRunner,
+    paths: &ServicePaths,
+    enable_linger: bool,
+) -> eyre::Result<()> {
     let unit_path = paths.unit_path();
     let content = unit_content(paths)?;
 
     match std::fs::read_to_string(&unit_path) {
         Ok(existing) if existing == content => {
             println!("{UNIT_NAME} already installed and identical; nothing to do");
+            linger_followup(runner, enable_linger);
             return Ok(());
         }
         Ok(_) => {
@@ -224,7 +236,62 @@ pub fn install(runner: &dyn CommandRunner, paths: &ServicePaths) -> eyre::Result
     )?;
 
     println!("installed and enabled {UNIT_NAME} (loopback-only: {SERVE_HOST}:{SERVE_PORT})");
+    linger_followup(runner, enable_linger);
     Ok(())
+}
+
+/// Opt-in linger enable (never disable) plus a probe that warns when linger
+/// is off. Failures here never fail install.
+fn linger_followup(runner: &dyn CommandRunner, enable_linger: bool) {
+    if enable_linger {
+        match runner.run(Path::new("loginctl"), &["enable-linger"]) {
+            Ok(out) if out.success() => {
+                println!("linger enabled for this user");
+            }
+            Ok(out) => {
+                forward(&out);
+                eprintln!(
+                    "could not enable linger (`loginctl enable-linger` exited {}); {LINGER_OFF_HINT}",
+                    out.exit_code
+                );
+            }
+            Err(e) => {
+                eprintln!("could not run `loginctl enable-linger`: {e}; {LINGER_OFF_HINT}");
+            }
+        }
+    }
+
+    let Some(user) = current_username(runner) else {
+        println!("{LINGER_OFF_HINT}");
+        return;
+    };
+    match runner.run(
+        Path::new("loginctl"),
+        &["show-user", &user, "-p", "Linger", "--value"],
+    ) {
+        Ok(out) if out.success() => {
+            if String::from_utf8_lossy(&out.stdout).trim() == "yes" {
+                return;
+            }
+            println!("{LINGER_OFF_HINT}");
+        }
+        Ok(_) | Err(_) => println!("{LINGER_OFF_HINT}"),
+    }
+}
+
+fn current_username(runner: &dyn CommandRunner) -> Option<String> {
+    if let Ok(user) = std::env::var("USER") {
+        let user = user.trim();
+        if !user.is_empty() {
+            return Some(user.to_string());
+        }
+    }
+    let out = runner.run(Path::new("id"), &["-un"]).ok()?;
+    if !out.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
 }
 
 /// Stop, disable, and remove the unit file, then reload user systemd.

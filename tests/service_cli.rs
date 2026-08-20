@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nzm::service::{
-    CommandRunner, RunOutcome, SERVE_HOST, SERVE_PORT, ServicePaths, UNIT_NAME, install, logs,
-    status, uninstall, unit_content,
+    CommandRunner, LINGER_OFF_HINT, RunOutcome, SERVE_HOST, SERVE_PORT, ServicePaths, UNIT_NAME,
+    install, logs, status, uninstall, unit_content,
 };
 use tempfile::TempDir;
 
@@ -90,6 +90,44 @@ fn failed(code: i32, stderr: &str) -> RunOutcome {
         stdout: Vec::new(),
         stderr: stderr.as_bytes().to_vec(),
     }
+}
+
+fn show_user(user: &str) -> RecordedCall {
+    RecordedCall {
+        program: PathBuf::from("loginctl"),
+        args: vec![
+            "show-user".into(),
+            user.into(),
+            "-p".into(),
+            "Linger".into(),
+            "--value".into(),
+        ],
+    }
+}
+
+fn enable_linger_call() -> RecordedCall {
+    RecordedCall {
+        program: PathBuf::from("loginctl"),
+        args: vec!["enable-linger".into()],
+    }
+}
+
+static USER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn with_user<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let _guard = USER_LOCK.lock().unwrap();
+    let previous = std::env::var("USER").ok();
+    // Serialized by USER_LOCK; required by std after env::set_var became unsafe.
+    unsafe {
+        std::env::set_var("USER", name);
+    }
+    let out = f();
+    unsafe {
+        match previous {
+            Some(value) => std::env::set_var("USER", value),
+            None => std::env::remove_var("USER"),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -202,36 +240,40 @@ fn install_writes_unit_atomically_and_runs_exact_user_commands() {
     runner.stage(text_out(SERVE_HELP_WITH_HOST));
     runner.stage(empty_out());
     runner.stage(empty_out());
+    runner.stage(text_out("yes\n"));
 
-    install(&runner, &paths).unwrap();
+    with_user("nzmtest", || {
+        install(&runner, &paths, false).unwrap();
 
-    let unit_path = dir.path().join("systemd").join("user").join(UNIT_NAME);
-    assert_eq!(
-        std::fs::read_to_string(&unit_path).unwrap(),
-        expected_unit(&paths)
-    );
-    assert_eq!(
-        runner.calls(),
-        vec![
-            RecordedCall {
-                program: PathBuf::from("/opt/nzm/bin/nzm"),
-                args: vec!["serve".into(), "--help".into()],
-            },
-            RecordedCall {
-                program: PathBuf::from("systemctl"),
-                args: vec!["--user".into(), "daemon-reload".into()],
-            },
-            RecordedCall {
-                program: PathBuf::from("systemctl"),
-                args: vec![
-                    "--user".into(),
-                    "enable".into(),
-                    "--now".into(),
-                    UNIT_NAME.into()
-                ],
-            },
-        ]
-    );
+        let unit_path = dir.path().join("systemd").join("user").join(UNIT_NAME);
+        assert_eq!(
+            std::fs::read_to_string(&unit_path).unwrap(),
+            expected_unit(&paths)
+        );
+        assert_eq!(
+            runner.calls(),
+            vec![
+                RecordedCall {
+                    program: PathBuf::from("/opt/nzm/bin/nzm"),
+                    args: vec!["serve".into(), "--help".into()],
+                },
+                RecordedCall {
+                    program: PathBuf::from("systemctl"),
+                    args: vec!["--user".into(), "daemon-reload".into()],
+                },
+                RecordedCall {
+                    program: PathBuf::from("systemctl"),
+                    args: vec![
+                        "--user".into(),
+                        "enable".into(),
+                        "--now".into(),
+                        UNIT_NAME.into()
+                    ],
+                },
+                show_user("nzmtest"),
+            ]
+        );
+    });
 }
 
 #[test]
@@ -244,12 +286,12 @@ fn install_identical_is_an_idempotent_noop() {
     std::fs::write(&unit_path, expected_unit(&paths)).unwrap();
 
     let runner = FakeRunner::new();
-    install(&runner, &paths).unwrap();
+    runner.stage(text_out("yes\n"));
+    with_user("nzmtest", || {
+        install(&runner, &paths, false).unwrap();
+    });
 
-    assert!(
-        runner.calls().is_empty(),
-        "identical install must not run anything"
-    );
+    assert_eq!(runner.calls(), vec![show_user("nzmtest")]);
     assert_eq!(
         std::fs::read_to_string(&unit_path).unwrap(),
         expected_unit(&paths)
@@ -266,7 +308,7 @@ fn install_refuses_divergent_unit_without_running_commands() {
     std::fs::write(&unit_path, "[Unit]\nDescription=hand-edited\n").unwrap();
 
     let runner = FakeRunner::new();
-    let err = install(&runner, &paths).unwrap_err();
+    let err = install(&runner, &paths, false).unwrap_err();
 
     let message = err.to_string();
     assert!(message.contains("refusing to overwrite divergent unit"));
@@ -286,7 +328,7 @@ fn install_fails_before_write_when_serve_help_errors() {
     let runner = FakeRunner::new();
     runner.stage(failed(1, "error: unexpected argument '--bogus' found"));
 
-    let err = install(&runner, &paths).unwrap_err();
+    let err = install(&runner, &paths, false).unwrap_err();
 
     let message = err.to_string();
     assert!(message.contains("exited with 1"));
@@ -315,7 +357,7 @@ fn install_fails_before_write_when_host_flag_missing() {
     let runner = FakeRunner::new();
     runner.stage(text_out(SERVE_HELP_WITHOUT_HOST));
 
-    let err = install(&runner, &paths).unwrap_err();
+    let err = install(&runner, &paths, false).unwrap_err();
 
     assert!(err.to_string().contains("does not advertise `--host`"));
     assert!(
@@ -324,6 +366,134 @@ fn install_fails_before_write_when_host_flag_missing() {
             .join("user")
             .join(UNIT_NAME)
             .exists()
+    );
+}
+
+#[test]
+fn linger_off_hint_names_enable_command() {
+    assert!(LINGER_OFF_HINT.contains("loginctl enable-linger"));
+}
+
+#[test]
+fn install_linger_no_warns_and_does_not_enable() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths_with(unit_dir_of(&dir));
+    let runner = FakeRunner::new();
+    runner.stage(text_out(SERVE_HELP_WITH_HOST));
+    runner.stage(empty_out());
+    runner.stage(empty_out());
+    runner.stage(text_out("no\n"));
+
+    with_user("nzmtest", || {
+        install(&runner, &paths, false).unwrap();
+    });
+
+    let calls = runner.calls();
+    assert!(!calls.contains(&enable_linger_call()));
+    assert_eq!(calls.last(), Some(&show_user("nzmtest")));
+}
+
+#[test]
+fn install_linger_flag_invokes_enable_once() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths_with(unit_dir_of(&dir));
+    let runner = FakeRunner::new();
+    runner.stage(text_out(SERVE_HELP_WITH_HOST));
+    runner.stage(empty_out());
+    runner.stage(empty_out());
+    runner.stage(empty_out()); // enable-linger
+    runner.stage(text_out("yes\n"));
+
+    with_user("nzmtest", || {
+        install(&runner, &paths, true).unwrap();
+    });
+
+    let calls = runner.calls();
+    assert_eq!(
+        calls.iter().filter(|c| *c == &enable_linger_call()).count(),
+        1
+    );
+    assert_eq!(calls.last(), Some(&show_user("nzmtest")));
+}
+
+#[test]
+fn install_linger_enable_failure_does_not_fail_install() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths_with(unit_dir_of(&dir));
+    let runner = FakeRunner::new();
+    runner.stage(text_out(SERVE_HELP_WITH_HOST));
+    runner.stage(empty_out());
+    runner.stage(empty_out());
+    runner.stage(failed(1, "Access denied"));
+    runner.stage(text_out("no\n"));
+
+    with_user("nzmtest", || {
+        install(&runner, &paths, true).unwrap();
+    });
+
+    assert!(
+        dir.path()
+            .join("systemd")
+            .join("user")
+            .join(UNIT_NAME)
+            .exists()
+    );
+}
+
+#[test]
+fn identical_install_still_probes_linger_and_honors_flag() {
+    let dir = TempDir::new().unwrap();
+    let unit_dir = unit_dir_of(&dir);
+    std::fs::create_dir_all(&unit_dir).unwrap();
+    let paths = paths_with(unit_dir.clone());
+    std::fs::write(unit_dir.join(UNIT_NAME), expected_unit(&paths)).unwrap();
+
+    let runner = FakeRunner::new();
+    runner.stage(empty_out()); // enable-linger
+    runner.stage(text_out("yes\n"));
+    with_user("nzmtest", || {
+        install(&runner, &paths, true).unwrap();
+    });
+
+    assert_eq!(
+        runner.calls(),
+        vec![enable_linger_call(), show_user("nzmtest")]
+    );
+}
+
+#[test]
+fn install_linger_query_failure_does_not_fail_install() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths_with(unit_dir_of(&dir));
+    let runner = FakeRunner::new();
+    runner.stage(text_out(SERVE_HELP_WITH_HOST));
+    runner.stage(empty_out());
+    runner.stage(empty_out());
+    runner.stage(failed(127, "loginctl: command not found"));
+
+    with_user("nzmtest", || {
+        install(&runner, &paths, false).unwrap();
+    });
+}
+
+#[test]
+fn uninstall_never_runs_loginctl() {
+    let dir = TempDir::new().unwrap();
+    let unit_dir = unit_dir_of(&dir);
+    std::fs::create_dir_all(&unit_dir).unwrap();
+    let paths = paths_with(unit_dir.clone());
+    std::fs::write(unit_dir.join(UNIT_NAME), expected_unit(&paths)).unwrap();
+
+    let runner = FakeRunner::new();
+    runner.stage(empty_out());
+    runner.stage(empty_out());
+    uninstall(&runner, &unit_dir).unwrap();
+
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .all(|c| c.program != Path::new("loginctl"))
     );
 }
 
