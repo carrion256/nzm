@@ -121,4 +121,4 @@ The public CI runs formatting, Clippy with warnings denied, and workspace tests 
 
 ## License
 
-GNU Affero General Public License v3.0 or later. See `LICENSE`.
+MIT + NO CLAUDE License (MITNC-1.0). See [LICENSE](LICENSE).
